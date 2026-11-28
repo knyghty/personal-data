@@ -9,7 +9,8 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 - POST /<token>/ingest: the collector names the files it stored in the bucket. Download them into the local
   copy of raw/ and run build.py in the background; answer 202 at once.
 - POST /<token>/rebuild: list the bucket for missing files, then run build.py, and answer when it is done.
-- GET /<token>/status: whether the catalog is readable, the last successful build and the running one, as JSON.
+- GET /<token>/status: whether the catalog is readable, the last successful build and the running one, and how
+  long the machine has been up and what last kept it awake, as JSON.
 - POST /sql: one read-only query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`; Grafana's
   data source.
 - /map and /grafana: a map and Grafana behind a passkey login; see web.py.
@@ -157,6 +158,7 @@ pending_lock = threading.Lock()
 work = threading.Event()
 last_request = time.monotonic()
 last_path = "none"
+started = time.monotonic()
 
 
 def fetch_sql() -> None:
@@ -283,9 +285,11 @@ def catalog_check() -> str:
 
 
 async def status(request: Request) -> JSONResponse:
-    """Whether queries can read the catalog, when a build last succeeded, and how long the current one has run.
+    """Whether queries can read the catalog, when a build last succeeded, how long the current one has run, and how
+    long the process has been up with the request that last counted as activity.
 
-    The collector's `query_server` job checks this every hour and fails when the tables are stuck."""
+    The collector's `query_server` job checks this every hour and fails when the tables are stuck or the machine
+    has not stopped for hours."""
     try:
         catalog = await asyncio.wait_for(asyncio.to_thread(catalog_check), timeout=30)
     except TimeoutError:
@@ -293,13 +297,18 @@ async def status(request: Request) -> JSONResponse:
     except duckdb.Error as e:
         catalog = str(e).splitlines()[0]
     succeeded = os.path.getmtime(BUILT) if os.path.exists(BUILT) else None
-    started = build_started
+    building = build_started
+    now = time.monotonic()
     return JSONResponse(
         {
             "catalog": catalog,
             "last_success": succeeded and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(succeeded)),
             "last_exit": last_exit,
-            "building_seconds": started and round(time.time() - started),
+            "building_seconds": building and round(time.time() - building),
+            "up_seconds": round(now - started),
+            "busy": busy(),
+            "last_request": last_path,
+            "idle_seconds": round(now - last_request),
         }
     )
 
