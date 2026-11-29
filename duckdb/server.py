@@ -51,6 +51,7 @@ IDLE_SECONDS = int(os.environ.get("IDLE_SECONDS", "300"))
 RECONCILE_SECONDS = 24 * 3600
 BUILD_TIMEOUT = int(os.environ.get("BUILD_TIMEOUT", "3600"))
 BUILT = os.path.join(ROOT, ".built")  # its mtime is when a build last succeeded
+FAILURES = os.path.join(ROOT, ".build_failures")  # the statements the last finished build failed, one per line
 QUERY_TIMEOUT = 120
 MAX_CHARS = 60_000
 SQL_MAX_ROWS = 100_000
@@ -206,6 +207,7 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
             "TABLES_SQL": os.path.join(ROOT, "duckdb", "tables.sql"),
             "LAKE_CATALOG": CATALOG,
             "LAKE_DATA": LAKE_DATA,
+            "BUILD_FAILURES": FAILURES,
         }
         build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.py")
         build_started = time.time()
@@ -297,6 +299,11 @@ async def status(request: Request) -> JSONResponse:
     except duckdb.Error as e:
         catalog = str(e).splitlines()[0]
     succeeded = os.path.getmtime(BUILT) if os.path.exists(BUILT) else None
+    try:
+        with open(FAILURES) as f:
+            failures = [line.rstrip("\n") for line in f if line.strip()]
+    except OSError:
+        failures = []
     building = build_started
     now = time.monotonic()
     return JSONResponse(
@@ -304,6 +311,7 @@ async def status(request: Request) -> JSONResponse:
             "catalog": catalog,
             "last_success": succeeded and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(succeeded)),
             "last_exit": last_exit,
+            "failures": failures,
             "building_seconds": building and round(time.time() - building),
             "up_seconds": round(now - started),
             "busy": busy(),

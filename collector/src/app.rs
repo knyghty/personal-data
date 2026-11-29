@@ -25,6 +25,7 @@ use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
+use crate::freshness::{self, Freshness};
 use crate::github::GitHub;
 use crate::monitor::{Cron, Routine};
 use crate::raw::Raw;
@@ -210,6 +211,8 @@ pub(crate) struct Failure {
 pub(crate) struct Report {
     /// Result per source of the daily jobs that were due: `ok` or `error: <message>`.
     pub daily: Map<String, Value>,
+    /// Result per checked source of whether it stored data lately: `ok` or `error: <message>`.
+    pub freshness: Map<String, Value>,
     /// Result per source of the hourly jobs.
     pub hourly: Map<String, Value>,
     /// Wall-clock seconds the run took.
@@ -316,10 +319,16 @@ impl App {
                         let force_daily = query.get("job").map(String::as_str) == Some("daily");
                         let report = app.run(force_daily).await;
                         drop(guard);
-                        let status = if report.failures().is_empty() {
-                            StatusCode::OK
-                        } else {
+                        // Stale data is escalated like a failed job but does not fail the run: the deploy's smoke
+                        // run would go red while the Mac is away.
+                        let failed = report
+                            .failures()
+                            .iter()
+                            .any(|failure| failure.job != freshness::JOB);
+                        let status = if failed {
                             StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::OK
                         };
                         (status, Json(report)).into_response()
                     },
@@ -424,6 +433,7 @@ impl App {
         let daily = join_all(due.iter().map(|source| self.daily(source.as_ref(), now))).await;
         Report {
             daily: daily.into_iter().collect(),
+            freshness: Freshness(&self.store).check(Utc::now()),
             hourly: hourly.into_iter().collect(),
             seconds: started.elapsed().as_secs_f64(),
         }
@@ -435,7 +445,11 @@ impl App {
     /// # Errors
     /// An upload to the bucket fails for good.
     pub(crate) async fn save(&self, files: &[File], message: &str) -> Result<Option<String>> {
-        self.raw.save(files, message).await
+        let saved = tri!(self.raw.save(files, message).await);
+        if saved.is_some() {
+            Freshness(&self.store).record(files, Utc::now());
+        }
+        Ok(saved)
     }
 }
 
@@ -461,8 +475,12 @@ impl Report {
     }
 
     /// Each job's results, hourly first.
-    const fn jobs(&self) -> [(&'static str, &Map<String, Value>); 2] {
-        [("hourly", &self.hourly), ("daily", &self.daily)]
+    const fn jobs(&self) -> [(&'static str, &Map<String, Value>); 3] {
+        [
+            ("hourly", &self.hourly),
+            ("daily", &self.daily),
+            (freshness::JOB, &self.freshness),
+        ]
     }
 }
 

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod app;
+pub mod freshness;
 pub mod github;
 pub mod monitor;
 pub mod raw;

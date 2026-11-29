@@ -23,6 +23,7 @@ fn results<const N: usize>(entries: [(&str, &str); N]) -> Map<String, Value> {
 fn lists_failures() -> Result<()> {
     let report = Report {
         daily: results([("home_assistant", "error: 502 from HA")]),
+        freshness: results([("network", "error: no new files for 5 hours")]),
         hourly: results([("withings", "ok"), ("weather", "error: no location")]),
         seconds: 0.0_f64,
     };
@@ -39,8 +40,13 @@ fn lists_failures() -> Result<()> {
                 job: "daily".into(),
                 source: "home_assistant".into(),
             },
+            Failure {
+                error: "no new files for 5 hours".into(),
+                job: "freshness".into(),
+                source: "network".into(),
+            },
         ],
-        "the two failures in order"
+        "the three failures in order"
     );
     Ok(())
 }
@@ -165,5 +171,43 @@ async fn a_repeated_failure_starts_the_fixer_once_and_every_failed_run_returns_5
         "the payload names the source, the job and the error"
     );
     drop(seen);
+    Ok(())
+}
+
+/// A source that stopped storing is reported under `freshness` and escalated on the second run, but the run itself
+/// still answers 200.
+#[tokio::test]
+async fn stale_data_is_escalated_without_failing_the_run() -> Result<()> {
+    let (gh, recorded) = testing::fake_github().await;
+    let app = testing::app(&gh);
+    let stale = Utc::now()
+        .checked_sub_signed(TimeDelta::days(3))
+        .unwrap_or_default();
+    tri!(app.store.set("last_saved/network", &stale));
+    let base = testing::serve(Arc::clone(&app).router()).await;
+    let http = reqwest::Client::new();
+    for run in 1_u32..=2 {
+        let resp = tri!(
+            http.post(format!("{base}/admin/run"))
+                .bearer_auth(ADMIN)
+                .send()
+                .await
+        );
+        ensure!(resp.status() == 200, "run {run} answers 200");
+        let report: Value = tri!(resp.json().await);
+        let err = report
+            .pointer("/freshness/network")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        ensure!(
+            err.starts_with("error: no new files for 72 hours"),
+            "run {run}: {err}"
+        );
+        let fires = testing::lock(&recorded).fires.len();
+        ensure!(
+            fires == usize::from(run == 2),
+            "run {run}: the second stale run starts the fixer"
+        );
+    }
     Ok(())
 }

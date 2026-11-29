@@ -15,7 +15,8 @@ Every other table is rebuilt only when its statement changed, the files its glob
 reads was rebuilt in this run. A statement that reads no files and no tables runs every time.
 
 A failed statement is printed and skipped; the exit status is 1 if any failed for a reason other than a source
-without files or a table missing because of one.
+without files or a table missing because of one. Those failures, one `<table>: <error>` line each, are written to
+BUILD_FAILURES when it is set, so the query server can say which tables are broken.
 """
 
 import glob
@@ -206,7 +207,7 @@ def main() -> int:
     names: dict[str, list[str]] = {}  # variables and macros, with the globs they read
     definitions: dict[str, str] = {}  # their statements, with those of the variables and macros they use
     rebuilt: set[str] = set()
-    failed = False
+    failed: list[str] = []
     with open(SQL) as f:
         sql = f.read()
     for stmt in statements(sql):
@@ -252,15 +253,20 @@ def main() -> int:
             except duckdb.Error:
                 pass  # no transaction was open
             # A source without files yet fails its table, and then the tables and comments built on it.
+            line = f"{name or stmt[:60]}: {str(e).splitlines()[0]}"
             if "No files found" not in str(e) and "does not exist" not in str(e):
-                failed = True
-            print(f"{name or stmt[:60]}: {str(e).splitlines()[0]}", file=sys.stderr)
+                failed.append(line)
+            print(line, file=sys.stderr)
         if create_m and name:
             tables.append(name)
         if (took := time.monotonic() - started) > 5:
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KB on Linux, bytes on macOS
             print(f"  {took:.0f}s, peak {peak >> 10} MB: {stmt.splitlines()[-1][:80]}", file=sys.stderr, flush=True)
     print(f"rebuilt {len(rebuilt)} of {len(tables)} tables: {', '.join(sorted(rebuilt))}", file=sys.stderr)
+    if path := os.environ.get("BUILD_FAILURES"):
+        with open(path + ".tmp", "w") as f:
+            f.write("".join(line + "\n" for line in failed))
+        os.replace(path + ".tmp", path)
     compact(con)
     con.close()
     return 1 if failed else 0
