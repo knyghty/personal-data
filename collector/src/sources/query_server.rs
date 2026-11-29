@@ -38,6 +38,9 @@ struct Status {
     busy: bool,
     /// `ok`, or why a query could not read the catalog.
     catalog: String,
+    /// The statements the last finished build failed, as `<table>: <error>`.
+    #[serde(default)]
+    failures: Vec<String>,
     /// Seconds since the request that last counted as activity.
     #[serde(default)]
     idle_seconds: i64,
@@ -96,13 +99,18 @@ impl Source for QueryServer {
                 status.busy
             );
         }
+        let failing = if status.failures.is_empty() {
+            String::new()
+        } else {
+            format!("; failing: {}", status.failures.join("; "))
+        };
         let Some(at) = status.last_success else {
-            bail!("no build succeeded yet");
+            bail!("no build succeeded yet{failing}");
         };
         let age = Utc::now().signed_duration_since(at);
         if age > STALE_AFTER {
             bail!(
-                "no build succeeded for {} hours, last at {at}",
+                "no build succeeded for {} hours, last at {at}{failing}",
                 age.num_hours()
             );
         }

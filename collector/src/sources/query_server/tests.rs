@@ -76,6 +76,20 @@ async fn a_stale_or_missing_build_fails() -> Result<()> {
     )
     .await;
     ensure!(never == "no build succeeded yet", "{never}");
+    let broken = error(
+        StatusCode::OK,
+        json!({
+            "catalog": "ok",
+            "last_success": old,
+            "building_seconds": null,
+            "failures": ["sleep: Binder Error: column x not found", "steps: Parser Error"],
+        }),
+    )
+    .await;
+    ensure!(
+        broken.ends_with("; failing: sleep: Binder Error: column x not found; steps: Parser Error"),
+        "the failed tables are named: {broken}"
+    );
     Ok(())
 }
 
