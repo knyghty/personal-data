@@ -624,6 +624,14 @@ fly secrets set -a <collector app> INGEST_URL=https://<app>.fly.dev/<token>/inge
 
 Then add `https://<app>.fly.dev/<token>/mcp` as a custom connector in Claude (Settings, Connectors). The URL is the credential: keep it private, and change `MCP_TOKEN` to revoke it.
 
+### Deploy the query server from GitHub
+
+Every push to `main` that touches `duckdb/` runs `.github/workflows/query-server.yml`: it compiles the Python files, deploys with `flyctl deploy --remote-only --ha=false` and checks `/health`. Run it by hand from the Actions tab (or `POST /repos/knyghty/personal-data/actions/workflows/query-server.yml/dispatches` with `{"ref":"main"}`) to deploy without a change. Pull requests run only the check. It needs its own deploy token, because `FLY_API_TOKEN` is scoped to the collector:
+
+```sh
+fly tokens create deploy -a dawn-meadowbrook-804 -x 8760h | gh secret set FLY_API_TOKEN_QUERY -R knyghty/personal-data
+```
+
 ### Grafana
 
 A custom domain (`<domain>`) is the query server under its own name: the map at `/map` and Grafana at `/grafana`, behind a passkey login. Grafana (`grafana/`, app `personal-data-grafana`) has no public address. The query server proxies `/grafana` to it over the private network (`personal-data-grafana.flycast`) and sets `X-WEBAUTH-USER`, which Grafana trusts as its login. It reads the data through the query server's `POST /sql`: the body is one SQL query, the reply JSON rows, with `Authorization: Bearer <MCP_TOKEN>`. It runs all the time, on a 512 MB machine with a 1 GB volume, so its alert rules are evaluated. The data source and the Trends dashboard are provisioned from `grafana/provisioning`; dashboards changed in Grafana are kept on the volume.

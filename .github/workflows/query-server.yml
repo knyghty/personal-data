@@ -1,0 +1,54 @@
+name: query-server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "duckdb/**"
+      - ".github/workflows/query-server.yml"
+  pull_request:
+    paths:
+      - "duckdb/**"
+      - ".github/workflows/query-server.yml"
+  # Deploy by hand from the Actions tab, or with the API, without a change to duckdb/.
+  workflow_dispatch:
+
+concurrency:
+  group: query-server-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: duckdb
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Only duckdb/, the part this job builds.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: duckdb
+          filter: blob:none
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m py_compile *.py
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: duckdb
+          filter: blob:none
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: flyctl deploy --remote-only --ha=false
+        env:
+          # A deploy token for dawn-meadowbrook-804 only: FLY_API_TOKEN is scoped to the collector's app.
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
+      - name: Health check
+        run: curl -fsS --retry 10 --retry-all-errors --retry-delay 5 https://dawn-meadowbrook-804.fly.dev/health
