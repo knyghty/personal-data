@@ -2461,9 +2461,143 @@ JOIN watch w ON regexp_matches(o.name, w.pattern, 'i') AND (w.stores IS NULL OR 
 LEFT JOIN usual u USING (label)
 QUALIFY row_number() OVER (PARTITION BY o.source, o.id ORDER BY w.label) = 1;
 
+-- Documents -----------------------------------------------------------------------
+-- Files dropped in the Mac's inbox folder, as received, and the text of every PDF page, extracted at build time by
+-- build.py's pdf_pages().
+CREATE OR REPLACE TABLE document AS
+SELECT file AS path, regexp_extract(file, '\d{8}T\d{6}\.\d{3}Z-(.+)\.\w+$', 1) AS name,
+       lower(regexp_extract(file, '\.(\w+)$', 1)) AS type,
+       strptime(regexp_extract(file, '(\d{8}T\d{6}\.\d{3}Z)', 1), '%Y%m%dT%H%M%S.%gZ')::TIMESTAMPTZ AS uploaded_at
+FROM glob('raw/documents/file/**/*');
+
+CREATE OR REPLACE TABLE document_page AS
+SELECT path, name, uploaded_at, unnest(generate_series(1, len(pages))) AS page, unnest(pages) AS text
+FROM (SELECT path, name, uploaded_at, pdf_pages(path) AS pages FROM document WHERE type = 'pdf')
+WHERE len(pages) > 0;
+
+-- Tax returns ---------------------------------------------------------------------
+-- Figures from Belastingdienst returns and assessments, transcribed by hand from the PDF and checked by hand, one file
+-- per document: {year, kind, dated, document, figures: [{section, item, amount, note}]}, amounts in EUR as printed.
+CREATE OR REPLACE TABLE tax_figure AS
+SELECT year::INT AS year, kind, dated::DATE AS dated, document, f->>'section' AS section, f->>'item' AS item,
+       (f->>'amount')::DECIMAL(14,2) AS amount, f->>'note' AS note
+FROM read_json('raw/tax_return/figures/**/*.json',
+               columns = {year: 'INT', kind: 'VARCHAR', dated: 'VARCHAR', document: 'VARCHAR', figures: 'JSON[]'}),
+     unnest(figures) AS t(f);
+
+-- ING (Enable Banking) ------------------------------------------------------------
+-- The ING current account the mortgage is paid from, through Enable Banking's PSD2 API, replies verbatim.
+CREATE OR REPLACE TABLE ing_account AS
+SELECT DISTINCT ON (a->>'uid')
+       a->>'uid' AS account_uid, a->'account_id'->>'iban' AS iban, a->>'name' AS name, a->>'product' AS product,
+       a->>'currency' AS currency, a->>'cash_account_type' AS cash_account_type,
+       (response->'access'->>'valid_until')::TIMESTAMPTZ AS consent_until, fetched_at AS linked_at
+FROM read_json('raw/ing/session/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON'}),
+     unnest(CAST(response->'accounts' AS JSON[])) AS t(a)
+ORDER BY a->>'uid', fetched_at DESC;
+
+CREATE OR REPLACE TABLE ing_balance AS
+SELECT regexp_extract(request->>'path', '/accounts/([^/]+)/', 1) AS account_uid, fetched_at,
+       b->>'balance_type' AS balance_type, (b->'balance_amount'->>'amount')::DECIMAL(14,2) AS amount,
+       b->'balance_amount'->>'currency' AS currency, (b->>'reference_date')::DATE AS reference_date
+FROM read_json('raw/ing/balances/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(balances JSON[])'}),
+     unnest(response.balances) AS t(b);
+
+CREATE OR REPLACE TABLE ing_transaction AS
+SELECT regexp_extract(request->>'path', '/accounts/([^/]+)/', 1) AS account_uid,
+       coalesce(t->>'entry_reference', t->>'transaction_id') AS id,
+       (t->>'booking_date')::DATE AS booking_date, (t->>'value_date')::DATE AS value_date,
+       CASE WHEN t->>'credit_debit_indicator' = 'DBIT' THEN -1 ELSE 1 END
+         * (t->'transaction_amount'->>'amount')::DECIMAL(14,2) AS amount,
+       t->'transaction_amount'->>'currency' AS currency,
+       CASE WHEN t->>'credit_debit_indicator' = 'DBIT' THEN t->'creditor'->>'name' ELSE t->'debtor'->>'name' END AS counterparty,
+       CASE WHEN t->>'credit_debit_indicator' = 'DBIT' THEN t->'creditor_account'->>'iban' ELSE t->'debtor_account'->>'iban' END AS counterparty_iban,
+       array_to_string(CAST(t->'remittance_information' AS VARCHAR[]), ' ') AS description,
+       t->>'status' AS status, t AS raw
+FROM read_json('raw/ing/transactions/**/*.json',
+               columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(transactions JSON[])'},
+               filename = true),
+     unnest(response.transactions) AS u(t)
+-- Pulls overlap by a week; the newest copy of each transaction wins. Without a reference, the whole record is the key.
+QUALIFY row_number() OVER (PARTITION BY account_uid, coalesce(id, md5(t::VARCHAR)) ORDER BY filename DESC) = 1;
+
+-- Mortgage ------------------------------------------------------------------------
+-- The mortgage terms per loan part, transcribed by hand from the offer, a rate change letter or ING's yearly
+-- jaaroverzicht and checked by hand, one file per document: {lender, as_of, document, payee, parts: [{part, type,
+-- balance, rate, fixed_until, ends}]}. balance is the part's balance at as_of, before that month's payment; rate a
+-- yearly fraction (0.0385). The newest file per part wins.
+CREATE OR REPLACE TABLE mortgage_part AS
+SELECT DISTINCT ON (p->>'part')
+       p->>'part' AS part, lender, p->>'type' AS type, as_of::DATE AS as_of, (p->>'balance')::DECIMAL(14,2) AS balance,
+       (p->>'rate')::DOUBLE AS rate, (p->>'fixed_until')::DATE AS fixed_until, (p->>'ends')::DATE AS ends,
+       payee, document
+FROM read_json('raw/mortgage/terms/**/*.json',
+               columns = {lender: 'VARCHAR', as_of: 'VARCHAR', document: 'VARCHAR', payee: 'VARCHAR', parts: 'JSON[]'}),
+     unnest(parts) AS t(p)
+ORDER BY p->>'part', as_of::DATE DESC;
+
+-- Month k of each part from its as_of: an annuity keeps the payment that pays it off by `ends`, linear repays the
+-- same amount each month, interest_only repays nothing. Past fixed_until the rate is unknown and assumed unchanged.
+CREATE OR REPLACE TABLE mortgage_schedule AS
+WITH p AS (
+  SELECT *, rate / 12 AS r, date_diff('month', as_of, ends) AS n FROM mortgage_part
+), m AS (
+  SELECT p.*, k,
+         CASE type
+           WHEN 'annuity' THEN CASE WHEN r = 0 THEN balance / n ELSE balance * r / (1 - pow(1 + r, -n)) END
+         END AS annuity
+  FROM p, generate_series(1, greatest(n, 0)) AS g(k)
+), b AS (
+  SELECT *,
+         CASE type
+           WHEN 'annuity' THEN CASE WHEN r = 0 THEN balance - annuity * (k - 1)
+                                    ELSE balance * pow(1 + r, k - 1) - annuity * (pow(1 + r, k - 1) - 1) / r END
+           WHEN 'linear' THEN balance - balance / n * (k - 1)
+           ELSE balance
+         END AS start_balance
+  FROM m
+)
+SELECT part, type, (as_of + to_months(k - 1)::INTERVAL)::DATE AS month, k AS payment_no,
+       round(start_balance, 2)::DECIMAL(14,2) AS balance_start,
+       round(start_balance * r, 2)::DECIMAL(14,2) AS interest,
+       round(CASE type WHEN 'annuity' THEN annuity - start_balance * r
+                       WHEN 'linear' THEN balance / n ELSE 0 END, 2)::DECIMAL(14,2) AS repayment,
+       round(CASE type WHEN 'annuity' THEN annuity
+                       WHEN 'linear' THEN balance / n + start_balance * r
+                       ELSE start_balance * r END, 2)::DECIMAL(14,2) AS payment,
+       rate, (as_of + to_months(k - 1)::INTERVAL)::DATE >= fixed_until AS rate_assumed
+FROM b;
+
+-- Each month's expected payment against what left the ING account for the payee in mortgage_part.
+CREATE OR REPLACE TABLE mortgage_check AS
+WITH expected AS (
+  SELECT month, sum(payment) AS expected, sum(interest) AS interest, sum(repayment) AS repayment,
+         sum(balance_start - repayment) AS balance_end
+  FROM mortgage_schedule GROUP BY month
+), paid AS (
+  SELECT date_trunc('month', booking_date)::DATE AS month, -sum(amount) AS paid, count(*) AS payments
+  FROM ing_transaction
+  WHERE amount < 0 AND counterparty ILIKE (SELECT '%' || any_value(payee) || '%' FROM mortgage_part)
+  GROUP BY ALL
+)
+SELECT e.month, e.expected, p.paid, p.paid - e.expected AS difference, p.payments, e.interest, e.repayment,
+       e.balance_end
+FROM expected e LEFT JOIN paid p ON date_trunc('month', e.month) = p.month
+WHERE e.month <= current_date
+ORDER BY e.month;
+
 -- Descriptions --------------------------------------------------------------------
 -- The MCP server's `tables` tool shows these, so they are the documentation Claude sees.
 
+COMMENT ON TABLE document IS 'Files the owner dropped in the inbox folder on his Mac (iCloud Drive, Personal data inbox): tax returns and assessments, mortgage statements, contracts and other papers, one row per file as received. name is the file name as a slug, type the extension, path the file under raw/ (read a CSV or JSON one with read_csv or read_json on it). The text of PDFs is in document_page.';
+COMMENT ON TABLE document_page IS 'The text of every page of every PDF in document, extracted with pypdf: one row per page, page counted from 1. Search with ilike or regexp_matches on text, then read the matching pages whole. Most are Dutch (Belastingdienst, ING). Layout is lost: tables come out as lines of label and amount. A scanned PDF without a text layer has empty pages.';
+COMMENT ON TABLE tax_figure IS 'Figures from the owner''s Dutch income tax returns (aangifte) and assessments (aanslag, voorlopige aanslag), transcribed by hand from the PDF and checked by hand: one row per figure with the tax year, the document kind and date, section (Box 1, Box 3, Eigen woning, Totaal and so on) and item as printed, amount in EUR. document is the PDF''s path in document_page, for anything not transcribed.';
+COMMENT ON TABLE ing_account IS 'The owner''s ING accounts linked through Enable Banking (PSD2): the current account the mortgage is paid from. consent_until is when access ends; it has to be renewed by hand at /ing/auth on the collector before then.';
+COMMENT ON TABLE ing_balance IS 'Balances of the ING accounts, about every six hours since linking: balance_type is the PSD2 code (CLBD closing booked, ITAV interim available, and so on).';
+COMMENT ON TABLE ing_transaction IS 'Transactions on the ING accounts through Enable Banking: amount negative for money out, counterparty the other side, description the remittance lines joined. status BOOK is booked, PDNG pending. History goes back as far as ING allowed at linking (up to two years). raw holds the whole PSD2 record.';
+COMMENT ON TABLE mortgage_part IS 'The owner''s ING mortgage per loan part (leningdeel), from the newest hand-checked terms: type annuity, linear or interest_only, balance at as_of, yearly rate as a fraction, fixed_until (end of the rate period), ends (end of the term), payee (how the payment appears in ing_transaction) and the document it came from. There is no API for the mortgage itself: refresh from each yearly ING jaaroverzicht hypotheek or rate change letter.';
+COMMENT ON TABLE mortgage_schedule IS 'The mortgage computed month by month from mortgage_part: per part and month the balance before the payment, interest, repayment and payment in EUR. Assumes payments as agreed and no extra repayments; past fixed_until the rate is unknown and taken as unchanged (rate_assumed). For the balance on a date take the month''s balance_start; for interest paid in a year (aftrekbare rente) sum interest. Compare with mortgage_check and the next jaaroverzicht.';
+COMMENT ON TABLE mortgage_check IS 'Per month up to now: the expected mortgage payment (all parts) against what was paid from ING to the payee in mortgage_part, by booking month, with the expected interest, repayment and balance after the month. A difference beyond cents means the schedule is off: a rate change, an extra repayment, or a changed payment date.';
 COMMENT ON TABLE build_info IS 'When these tables were last built from raw/.';
 COMMENT ON TABLE seasonal_produce IS 'Dutch fruit and vegetables in season per month (1-12), from the Voedingscentrum seasonal calendar (based on Velt), which Milieu Centraal links to: one row per month, kind (vegetable or fruit) and Dutch name, lowercase. In season means grown outdoors or in an unheated greenhouse in the Netherlands, or stored without much energy (apples and pears all year). Produce never listed (bananas, citrus, avocado) never grows here in season.';
 COMMENT ON TABLE offer IS 'Supermarket and drugstore offers, one row per offer: source prijsprofeet (Albert Heijn, Dirk and other supermarkets from the PrijsProfeet API, with brand, EAN, category, Nutri-Score and the mechanic such as one_plus_one) or folderz (Kruidvat, Etos and other stores from folderz.nl list pages, with folderz''s quality rating excellent, good, average, poor or none). Prices in EUR; price is the offer price, null for a 1+1 without a price. valid_from and valid_until bound the offer; PrijsProfeet lists next week''s offers a week early (valid_from after first_seen), folderz validity is the days left on the card. first_seen is when the collector first stored it, which for the first pull is not when the offer started. History starts 6 November 2026.';

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "pytz==2026.5", "uvicorn==0.37.0", "webauthn==3.0.1"]
+# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "uvicorn==0.37.0", "webauthn==3.0.1"]
 # ///
 """Serve the DuckLake tables as a remote MCP server and update them as raw files arrive.
 
@@ -59,7 +59,8 @@ mcp = MCPServer(
     "personal-data",
     instructions=(
         "The user's personal data: Withings (body, sleep, heart, activity), Apple Health, Home Assistant, weather "
-        "and air quality, bunq banking, Albert Heijn receipts, Steam and GitHub activity. Call `tables` first to see what exists, then "
+        "and air quality, bunq and ING banking, the mortgage, tax returns and other documents (full text in "
+        "document_page), Albert Heijn receipts, Steam and GitHub activity. Call `tables` first to see what exists, then "
         "`query` with DuckDB SQL. Timestamps are TIMESTAMPTZ in UTC; the user lives in Europe/Amsterdam, so use "
         "AT TIME ZONE 'Europe/Amsterdam' for local days and hours. Aggregate in SQL rather than fetching raw rows. "
         "The raw JSON the tables come from can be read with read_json('raw/<source>/<type>/**/*.json') when a "

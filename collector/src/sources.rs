@@ -7,7 +7,9 @@ pub(super) mod bunq;
 pub(super) mod calendar;
 // Exported, so that `Login` can be `pub(crate)` for the re-export below.
 pub mod degiro;
+pub(super) mod documents;
 pub(super) mod earthquakes;
+pub(super) mod enable_banking;
 pub(super) mod github_activity;
 pub(super) mod gmail;
 pub(super) mod google;
@@ -74,6 +76,7 @@ pub(crate) fn all() -> Vec<Box<dyn Source>> {
         Box::new(withings::Withings),
         Box::new(apple_health::AppleHealth),
         Box::new(screen_time::ScreenTime),
+        Box::new(documents::Documents),
         Box::new(network::Network),
         Box::new(home_assistant::HomeAssistant),
         Box::new(weather::Weather),
@@ -99,6 +102,7 @@ pub(crate) fn all() -> Vec<Box<dyn Source>> {
         Box::new(moneybird::Moneybird),
         Box::new(degiro::PERSONAL),
         Box::new(degiro::PENSION),
+        Box::new(enable_banking::ING),
         Box::new(offers::Offers),
         Box::new(query_server::QueryServer),
     ]
