@@ -209,12 +209,13 @@ Install:
    rm key.pem cert.pem id.p12
    ```
 
-3. Build, copy and sign the binary. `codesign` lists the certificate as not trusted, which does not matter here:
+3. Build, copy and sign the binary. Sign a copy and move it into place: copying over the old binary keeps macOS's cached signature for that file, and launchd then refuses to start it (`OS_REASON_CODESIGNING`). `codesign` lists the certificate as not trusted, which does not matter here:
 
    ```sh
    cd mac && cargo build --release
-   mkdir -p ~/.local/bin && cp target/release/personal-data-mac ~/.local/bin/
-   codesign -f -s personal-data-mac --identifier com.knyghty.personal-data-mac ~/.local/bin/personal-data-mac
+   mkdir -p ~/.local/bin && cp target/release/personal-data-mac ~/.local/bin/personal-data-mac.new
+   codesign -f -s personal-data-mac --identifier com.knyghty.personal-data-mac ~/.local/bin/personal-data-mac.new
+   mv ~/.local/bin/personal-data-mac.new ~/.local/bin/personal-data-mac
    ```
 
 4. Write the config. Without one, the first run writes a template and fails.
