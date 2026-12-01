@@ -862,6 +862,27 @@ SELECT to_timestamp((s->'date'->>'uts')::BIGINT) AS loved_at, s->'artist'->>'nam
 FROM s
 WHERE s IS NOT NULL;
 
+-- ListenBrainz -------------------------------------------------------------------
+-- listens holds verbatim backfill pages ({"payload": {"listens": [...]}}); listen holds the list of new listens each
+-- hourly lookback found. A backfill page and a lookback can both hold a listen, so keep one per time and msid.
+
+CREATE OR REPLACE TABLE listenbrainz_listen AS
+WITH f AS (
+  SELECT fetched_at, if(filename LIKE '%/listens/%', response->'payload'->'listens', response) AS l
+  FROM read_json('raw/listenbrainz/**/*.json',
+                 columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'}, filename = true)
+), s AS (
+  SELECT fetched_at, unnest(from_json(l, '["JSON"]')) AS s FROM f
+)
+SELECT to_timestamp((s->>'listened_at')::BIGINT) AS ts, s->'track_metadata'->>'artist_name' AS artist,
+       nullif(s->'track_metadata'->>'release_name', '') AS album, s->'track_metadata'->>'track_name' AS track,
+       s->'track_metadata'->'mbid_mapping'->>'recording_mbid' AS recording_mbid,
+       s->'track_metadata'->'mbid_mapping'->>'release_mbid' AS release_mbid,
+       s->'track_metadata'->'additional_info'->>'submission_client' AS client, s->>'recording_msid' AS recording_msid
+FROM s
+WHERE s->>'listened_at' IS NOT NULL
+QUALIFY row_number() OVER (PARTITION BY ts, recording_msid ORDER BY fetched_at DESC) = 1;
+
 -- Apple Media Services -----------------------------------------------------------
 -- The privacy.apple.com export, saved by hand in Apple's folders under export/<last day covered>/, nested zips
 -- unpacked. Each export holds the full history, so read only the newest.
@@ -905,6 +926,15 @@ SELECT started_at, artist, album, track, 'apple_music'
 FROM apple_music_play
 WHERE duration_s > 30 AND played_s >= least(duration_s / 2, 240)
   AND started_at < (SELECT coalesce(min(ts), 'infinity') FROM lastfm_scrobble);
+
+-- ListenBrainz after the last Last.fm scrobble, since Last.fm stopped serving reads without Pro in December 2026. A
+-- second statement, so that music_play keeps the rows above while ListenBrainz has no files yet.
+CREATE OR REPLACE TABLE music_play AS
+SELECT * FROM music_play
+UNION ALL
+SELECT ts, artist, album, track, 'listenbrainz'
+FROM listenbrainz_listen
+WHERE ts > (SELECT coalesce(max(ts), '-infinity') FROM lastfm_scrobble);
 
 CREATE OR REPLACE TABLE apple_tv_play AS
 SELECT "UTC Start Time" AS started_at, "UTC End Time" AS ended_at, "Content Episode Name" AS series,
@@ -2663,9 +2693,10 @@ COMMENT ON TABLE steam_playtime_hour IS 'Steam minutes played per game per hour.
 COMMENT ON TABLE steam_achievement IS 'Steam achievements per game; unlocked_at is null when not achieved.';
 COMMENT ON TABLE steam_presence IS 'Steam status at each hourly check: personastate 0 offline, 1 online, 3 away; game is set while in a game.';
 COMMENT ON TABLE lastfm_scrobble IS 'The owner''sLast.fm scrobbles: Apple Music plays sent by a scrobbler app, so only what the scrobbler caught, and Apple Music plays appear only once the scrobbler app has run. ts is when the track finished or passed half, not when it started. album and the mbids (MusicBrainz ids) are null when Last.fm has none. loved is as of the fetch; lastfm_loved is current.';
+COMMENT ON TABLE listenbrainz_listen IS 'The owner''s ListenBrainz listens, sent by a scrobbler app, from December 2026 when Last.fm stopped serving scrobbles without Pro (older ones only if imported from Last.fm). ts is when the scrobbler counted the play. recording_mbid and release_mbid are ListenBrainz''s MusicBrainz match, null when unmatched. client is the submitting app.';
 COMMENT ON TABLE lastfm_loved IS 'Tracks the owner currently loves on Last.fm, with when he loved them.';
 COMMENT ON TABLE apple_music_play IS 'Every Apple Music play from Apple''s data export, from April 2024 to the export date (17 Oct 2026), including skips: played_s is how long it played, duration_s the track length. started_at is when it started. artist comes from the library or Apple''s play history, as the export has none on plays; null for a few. device is IPHONE, APPLETV, WATCH and so on.';
-COMMENT ON TABLE music_play IS 'All music the owner listened to, one row per counted play: Apple Music plays from the data export until the first Last.fm scrobble (16 Oct 2026), Last.fm scrobbles after, so nothing is counted twice. Apple plays count by Last.fm''s rule (over 30 s, played half or 4 minutes). source says which. Use this for listening history; apple_music_play has skips and devices.';
+COMMENT ON TABLE music_play IS 'All music the owner listened to, one row per counted play: Apple Music plays from the data export until the first Last.fm scrobble (16 Oct 2026), Last.fm scrobbles until Last.fm required Pro to read them (29 Nov 2026), ListenBrainz listens after, so nothing is counted twice. Apple plays count by Last.fm''s rule (over 30 s, played half or 4 minutes). source says which. Use this for listening history; apple_music_play has skips and devices.';
 COMMENT ON TABLE apple_tv_play IS 'Viewing sessions in the Apple TV app from Apple''s data export: series, season and episode title, played_s watched in the session, length_s the episode length.';
 COMMENT ON TABLE apple_podcast_episode IS 'Podcast episodes in Apple Podcasts from Apple''s data export, as of the export: the feed, podcast title (null for feeds no longer followed), last played and marked-played times, position_s in the episode and play count. Episode titles are not in the export.';
 COMMENT ON TABLE apple_purchase IS 'App Store and other Apple purchases and free downloads from Apple''s data export: item, the app it belongs to for in-app purchases, amount (0 for free) in currency, refunded, payment method.';

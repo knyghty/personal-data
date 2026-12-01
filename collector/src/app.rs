@@ -146,6 +146,12 @@ pub(crate) struct Config {
     pub lastfm_api_url: String,
     /// Last.fm user whose scrobbles to pull.
     pub lastfm_user: Option<String>,
+    /// `ListenBrainz` API base.
+    pub listenbrainz_api_url: String,
+    /// `ListenBrainz` user token, for higher rate limits. Listens are public, so it is optional.
+    pub listenbrainz_token: Option<String>,
+    /// `ListenBrainz` user whose listens to pull. Without it the source is off.
+    pub listenbrainz_user: Option<String>,
     /// Luchtmeetnet station numbers to pull. Empty turns the source off.
     pub luchtmeetnet_stations: Vec<String>,
     /// Base of the Luchtmeetnet open API.
@@ -502,9 +508,6 @@ impl Env {
         let http = tri!(Self::client());
         let github_api = self.url("GITHUB_API", "https://api.github.com");
         let github = tri!(self.github(http.clone(), &github_api));
-        let state_path = self
-            .get("STATE_PATH")
-            .unwrap_or_else(|| "/data/state.json".into());
         let cfg = Config {
             admin_secret: tri!(self.required("ADMIN_SECRET")),
             albert_heijn_url: "https://api.ah.nl".into(),
@@ -554,6 +557,9 @@ impl Env {
             lastfm_api_key: self.get("LASTFM_API_KEY"),
             lastfm_api_url: "https://ws.audioscrobbler.com/2.0/".into(),
             lastfm_user: self.get("LASTFM_USER"),
+            listenbrainz_api_url: "https://api.listenbrainz.org".into(),
+            listenbrainz_token: self.get("LISTENBRAINZ_TOKEN"),
+            listenbrainz_user: self.get("LISTENBRAINZ_USER"),
             // NL49017 is Amsterdam-Stadhouderskade.
             luchtmeetnet_stations: self.list("LUCHTMEETNET_STATIONS", "NL49017"),
             luchtmeetnet_url: "https://api.luchtmeetnet.nl/open_api".into(),
@@ -595,7 +601,7 @@ impl Env {
             job_lock: Mutex::new(()),
             raw: tri!(self.raw(http.clone())),
             routine: self.routine(http),
-            store: tri!(Store::try_from(Path::new(&state_path))),
+            store: tri!(Store::try_from(Path::new(&self.state_path()))),
             tasks: TaskTracker::new(),
         })
     }
@@ -714,6 +720,12 @@ impl Env {
             token: self.get("ROUTINE_TOKEN"),
             url: self.get("ROUTINE_FIRE_URL"),
         }
+    }
+
+    /// Where the state file lives.
+    fn state_path(&self) -> String {
+        self.get("STATE_PATH")
+            .unwrap_or_else(|| "/data/state.json".into())
     }
 
     /// An origin, or `default`, without a trailing slash.
