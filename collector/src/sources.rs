@@ -19,6 +19,7 @@ pub(super) mod knmi;
 pub(super) mod knmi_edr;
 pub(super) mod knmi_radar;
 pub(super) mod lastfm;
+pub(super) mod listenbrainz;
 pub(super) mod luchtmeetnet;
 pub(super) mod moneybird;
 pub(super) mod network;
@@ -85,6 +86,7 @@ pub(crate) fn all() -> Vec<Box<dyn Source>> {
         Box::new(bunq::BUSINESS),
         Box::new(steam::Steam),
         Box::new(lastfm::Lastfm),
+        Box::new(listenbrainz::ListenBrainz),
         Box::new(github_activity::GitHubActivity),
         Box::new(calendar::Calendar),
         Box::new(albert_heijn::AlbertHeijn),

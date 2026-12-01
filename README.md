@@ -28,6 +28,7 @@ Sources and types:
 | bunq, bunq_business | per account `payment`, `mastercard_action`, `request_inquiry`, `request_response`, per user `invoice`, `notification`, and daily `monetary_account`, `card` | hourly poll plus webhook |
 | steam | `summary`, `recently_played`, per game `achievements`, and daily `owned_games`, `badges`, `badge_progress`, `friends`, `bans`, `groups`, `wishlist` | hourly, all but `summary` only on change |
 | lastfm | `recent_tracks` (backfill), `scrobble`, and daily `user_info`, `loved_tracks` | hourly, only new scrobbles, daily types only on change |
+| listenbrainz | `listens` (backfill), `listen` | hourly, only new listens |
 | github | `event`, and daily `commit`, `contributions`, `issue`, `pull_request`, `issue_comment`, `discussion`, `discussion_comment`, `star`, `gist`, `followers`, `following` | hourly |
 | albert_heijn | `receipt` | hourly, only new receipts |
 | youtube | `video`: Data API details of each video in browser history | hourly, each video once |
@@ -393,6 +394,19 @@ The first runs backfill the whole history from `user.getRecentTracks` (`extended
 After the backfill, each hourly run reads again from 14 days before the newest stored scrobble, the oldest play Last.fm accepts. The Mac scrobbles live while the iPhone app sends its plays in batches with their original times, so older scrobbles often arrive after newer ones. The collector keeps the time, artist and track of every scrobble stored within the 14 days in its state. It commits only scrobbles not stored before, into `scrobble`. Those files are not verbatim replies but a list of the new tracks, with the request and their count in `request`.
 
 The now playing track has no time and appears as a scrobble once played, so it is ignored. 5xx replies and Last.fm errors 8, 11 and 16 are retried twice. Error 29, the rate limit, ends the run and keeps what it committed. The daily job stores `user.getInfo` (play count, registration) and all pages of `user.getLovedTracks`, each only when changed.
+
+Since 1 December 2026 Last.fm serves read methods only to API keys whose account has Pro; scrobbling stays free. Without Pro every call answers "Pro Required", and both jobs log a warning and skip without failing the run. They pick up again on their own if the account gets Pro. Listening history continues in ListenBrainz below.
+
+### ListenBrainz
+
+The `listenbrainz` source stores the plays a scrobbler sends to ListenBrainz, which replaced Last.fm when Last.fm started requiring Pro to read scrobbles.
+
+1. Create an account at https://listenbrainz.org and point a scrobbler at it (one with ListenBrainz support, or a Last.fm-compatible one set to ListenBrainz's endpoint with the user token from https://listenbrainz.org/settings/).
+2. Put the user name in `LISTENBRAINZ_USER` in `fly.toml`. Without it, the source is skipped. Listens are public, so no token is needed; `LISTENBRAINZ_TOKEN` as a secret only raises the rate limit.
+
+The first runs backfill the whole history from `/1/user/<user>/listens` (1000 per page), newest page first, 50 requests per run, into `listens`, each page verbatim and named by its oldest listen; `listenbrainz/cursor` in the state is where the next run continues. Each hourly run then reads again from 14 days before the newest stored listen and commits only listens not stored before into `listen`, a list of the new listens with the request and their count in `request`. Listens are keyed on their time and `recording_msid`. 5xx replies are retried twice; a 429 ends the run and keeps what it committed.
+
+`music_play` uses ListenBrainz after the last Last.fm scrobble, so a Last.fm history imported into ListenBrainz is not counted twice. A history imported after the backfill finished is older than the lookback and is not read; remove `listenbrainz/last` and `listenbrainz/seen` with `PUT /admin/state` to backfill again.
 
 Expected volume: about 1 KB per scrobble, so roughly 10 to 20 MB per year, plus the backfill once.
 
