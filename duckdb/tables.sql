@@ -2508,12 +2508,16 @@ WHERE len(pages) > 0;
 -- Tax returns ---------------------------------------------------------------------
 -- Figures from Belastingdienst returns and assessments, transcribed by hand from the PDF and checked by hand, one file
 -- per document: {year, kind, dated, document, figures: [{section, item, amount, note}]}, amounts in EUR as printed.
+-- The files come in through the inbox like any document, named "tax figures <anything>.json"; for each document the
+-- newest upload wins, so a corrected file replaces the old one.
 CREATE OR REPLACE TABLE tax_figure AS
 SELECT year::INT AS year, kind, dated::DATE AS dated, document, f->>'section' AS section, f->>'item' AS item,
        (f->>'amount')::DECIMAL(14,2) AS amount, f->>'note' AS note
-FROM read_json('raw/tax_return/figures/**/*.json',
-               columns = {year: 'INT', kind: 'VARCHAR', dated: 'VARCHAR', document: 'VARCHAR', figures: 'JSON[]'}),
-     unnest(figures) AS t(f);
+FROM (
+  SELECT * FROM read_json('raw/documents/file/**/*-tax-figures*.json', filename = true,
+                          columns = {year: 'INT', kind: 'VARCHAR', dated: 'VARCHAR', document: 'VARCHAR', figures: 'JSON[]'})
+  QUALIFY filename = max(filename) OVER (PARTITION BY document)
+), unnest(figures) AS t(f);
 
 -- ING (Enable Banking) ------------------------------------------------------------
 -- The ING current account the mortgage is paid from, through Enable Banking's PSD2 API, replies verbatim.
@@ -2554,17 +2558,18 @@ QUALIFY row_number() OVER (PARTITION BY account_uid, coalesce(id, md5(t::VARCHAR
 -- Mortgage ------------------------------------------------------------------------
 -- The mortgage terms per loan part, transcribed by hand from the offer, a rate change letter or ING's yearly
 -- jaaroverzicht and checked by hand, one file per document: {lender, as_of, document, payee, parts: [{part, type,
--- balance, rate, fixed_until, ends}]}. balance is the part's balance at as_of, before that month's payment; rate a
--- yearly fraction (0.0385). The newest file per part wins.
+-- balance, rate, fixed_until, ends, note}]}. balance is the part's balance at as_of, before that month's payment; rate a
+-- yearly fraction (0.0385). The files come in through the inbox, named "mortgage terms <anything>.json". The newest
+-- as_of per part wins, and of files with the same as_of the newest upload.
 CREATE OR REPLACE TABLE mortgage_part AS
 SELECT DISTINCT ON (p->>'part')
        p->>'part' AS part, lender, p->>'type' AS type, as_of::DATE AS as_of, (p->>'balance')::DECIMAL(14,2) AS balance,
        (p->>'rate')::DOUBLE AS rate, (p->>'fixed_until')::DATE AS fixed_until, (p->>'ends')::DATE AS ends,
-       payee, document
-FROM read_json('raw/mortgage/terms/**/*.json',
+       payee, document, p->>'note' AS note
+FROM read_json('raw/documents/file/**/*-mortgage-terms*.json', filename = true,
                columns = {lender: 'VARCHAR', as_of: 'VARCHAR', document: 'VARCHAR', payee: 'VARCHAR', parts: 'JSON[]'}),
      unnest(parts) AS t(p)
-ORDER BY p->>'part', as_of::DATE DESC;
+ORDER BY p->>'part', as_of::DATE DESC, filename DESC;
 
 -- Month k of each part from its as_of: an annuity keeps the payment that pays it off by `ends`, linear repays the
 -- same amount each month, interest_only repays nothing. Past fixed_until the rate is unknown and assumed unchanged.
@@ -2621,11 +2626,11 @@ ORDER BY e.month;
 
 COMMENT ON TABLE document IS 'Files the owner dropped in the inbox folder on his Mac (iCloud Drive, Personal data inbox): tax returns and assessments, mortgage statements, contracts and other papers, one row per file as received. name is the file name as a slug, type the extension, path the file under raw/ (read a CSV or JSON one with read_csv or read_json on it). The text of PDFs is in document_page.';
 COMMENT ON TABLE document_page IS 'The text of every page of every PDF in document, extracted with pypdf: one row per page, page counted from 1. Search with ilike or regexp_matches on text, then read the matching pages whole. Most are Dutch (Belastingdienst, ING). Layout is lost: tables come out as lines of label and amount. A scanned PDF without a text layer has empty pages.';
-COMMENT ON TABLE tax_figure IS 'Figures from the owner''s Dutch income tax returns (aangifte) and assessments (aanslag, voorlopige aanslag), transcribed by hand from the PDF and checked by hand: one row per figure with the tax year, the document kind and date, section (Box 1, Box 3, Eigen woning, Totaal and so on) and item as printed, amount in EUR. document is the PDF''s path in document_page, for anything not transcribed.';
+COMMENT ON TABLE tax_figure IS 'Figures from the owner''s Dutch income tax returns (aangifte) and assessments (aanslag, voorlopige aanslag), transcribed by hand from the PDF and checked by hand: one row per figure with the tax year, the document kind and date, section (Box 1, Box 3, Eigen woning, Totaal and so on) and item as printed, amount in EUR. document is the PDF''s name (document.name holds its slug), for anything not transcribed look in document_page.';
 COMMENT ON TABLE ing_account IS 'The owner''s ING accounts linked through Enable Banking (PSD2): the current account the mortgage is paid from. consent_until is when access ends; it has to be renewed by hand at /ing/auth on the collector before then.';
 COMMENT ON TABLE ing_balance IS 'Balances of the ING accounts, about every six hours since linking: balance_type is the PSD2 code (CLBD closing booked, ITAV interim available, and so on).';
 COMMENT ON TABLE ing_transaction IS 'Transactions on the ING accounts through Enable Banking: amount negative for money out, counterparty the other side, description the remittance lines joined. status BOOK is booked, PDNG pending. History goes back as far as ING allowed at linking (up to two years). raw holds the whole PSD2 record.';
-COMMENT ON TABLE mortgage_part IS 'The owner''s ING mortgage per loan part (leningdeel), from the newest hand-checked terms: type annuity, linear or interest_only, balance at as_of, yearly rate as a fraction, fixed_until (end of the rate period), ends (end of the term), payee (how the payment appears in ing_transaction) and the document it came from. There is no API for the mortgage itself: refresh from each yearly ING jaaroverzicht hypotheek or rate change letter.';
+COMMENT ON TABLE mortgage_part IS 'The owner''s ING mortgage per loan part (leningdeel), from the newest hand-checked terms: type annuity, linear or interest_only, balance at as_of, yearly rate as a fraction, fixed_until (end of the rate period), ends (end of the term), payee (how the payment appears in ing_transaction), the document it came from and a note saying which terms are estimated rather than read from a document. There is no API for the mortgage itself: refresh from each yearly ING jaaroverzicht hypotheek or rate change letter.';
 COMMENT ON TABLE mortgage_schedule IS 'The mortgage computed month by month from mortgage_part: per part and month the balance before the payment, interest, repayment and payment in EUR. Assumes payments as agreed and no extra repayments; past fixed_until the rate is unknown and taken as unchanged (rate_assumed). For the balance on a date take the month''s balance_start; for interest paid in a year (aftrekbare rente) sum interest. Compare with mortgage_check and the next jaaroverzicht.';
 COMMENT ON TABLE mortgage_check IS 'Per month up to now: the expected mortgage payment (all parts) against what was paid from ING to the payee in mortgage_part, by booking month, with the expected interest, repayment and balance after the month. A difference beyond cents means the schedule is off: a rate change, an extra repayment, or a changed payment date.';
 COMMENT ON TABLE build_info IS 'When these tables were last built from raw/.';

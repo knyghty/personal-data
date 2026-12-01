@@ -47,9 +47,7 @@ Sources and types:
 | apple_media_services | `export`: the privacy.apple.com export in Apple's folders, nested zips unpacked: Apple Music plays and library, podcasts, Apple TV, purchases, store activity, TestFlight, Game Center | by hand, dated by the last day covered |
 | moneybird | per administration `sales_invoice`, `purchase_invoice`, `receipt`, `journal_document`, `contact`, `financial_mutation`, `time_entry`, and daily `administration`, `ledger_account`, `project`, `product`, `tax_rate`, `financial_account`, `recurring_sales_invoice` | hourly, only new or changed items; daily only on change |
 | offers | per store `prijsprofeet` (supermarket offers from the PrijsProfeet API) and `folderz` (drugstore offers the Pi parses from folderz.nl) | daily pull and daily push, only offers not stored before |
-| documents | `file`: tax returns, mortgage statements and other papers dropped in the Mac's inbox folder, as received | pushed by the Mac every 15 minutes |
-| tax_return | `figures`: key figures of each return or assessment, transcribed from the PDF and checked by hand | by hand |
-| mortgage | `terms`: the mortgage's loan parts, transcribed from the offer or ING's yearly statement and checked by hand | by hand, yearly |
+| documents | `file`: tax returns, mortgage statements and other papers dropped in the Mac's inbox folder, as received, and the hand-transcribed tax figures and mortgage terms (JSON) | pushed by the Mac every 15 minutes |
 | ing | `session`, and per account `balances`, `transactions` (Enable Banking PSD2) | every 6 hours, last 7 days |
 | query_server | nothing stored: checks that the query server answers queries and builds its tables | hourly |
 
@@ -580,10 +578,10 @@ Drop a file in `~/Library/Mobile Documents/com~apple~CloudDocs/Personal data inb
 
 The query server lists them in `document` and extracts the text of every PDF page with pypdf into `document_page`, so questions about a return can be answered from its text. A scanned PDF without a text layer gives empty pages.
 
-The figures asked about most are transcribed by hand from the PDF and checked by hand, as the blood tests are, and stored with `PUT /admin/raw/...`:
+The figures asked about most are transcribed by hand from the PDF and checked by hand, as the blood tests are, saved as JSON and dropped in the same inbox:
 
-- `raw/tax_return/figures/<year>/<name>.json`: `{"year", "kind" (aangifte, aanslag, voorlopige aanslag), "dated", "document" (the PDF's path), "figures": [{"section", "item", "amount", "note"}]}`, giving `tax_figure`.
-- `raw/mortgage/terms/<year>/<name>.json`: `{"lender", "as_of", "document", "payee" (how the payment shows in ING), "parts": [{"part", "type" (annuity, linear or interest_only), "balance" (at as_of), "rate" (yearly fraction), "fixed_until", "ends"}]}`, giving `mortgage_part`. The newest file per part wins.
+- `tax figures <anything>.json`: `{"year", "kind" (aangifte, aanslag, voorlopige aanslag), "dated", "document" (the PDF's name), "figures": [{"section", "item", "amount", "note"}]}`, giving `tax_figure`. For each document the newest upload wins, so a corrected file replaces the old one.
+- `mortgage terms <anything>.json`: `{"lender", "as_of", "document", "payee" (how the payment shows in ING), "parts": [{"part", "type" (annuity, linear or interest_only), "balance" (at as_of), "rate" (yearly fraction), "fixed_until", "ends", "note" (what is estimated)}]}`, giving `mortgage_part`. The newest as_of per part wins.
 
 There is no API for the mortgage itself: PSD2 covers payment accounts only, and so do the aggregators built on it. `mortgage_schedule` therefore computes each part month by month from its terms, and `mortgage_check` compares each month's expected payment with what left the ING account for the payee. A mismatch means the terms changed (a new rate, an extra repayment): add the new letter or the yearly jaaroverzicht hypotheek (in Mijn ING under the mortgage's documents, each January) to the inbox and transcribe its terms.
 
