@@ -3,7 +3,6 @@
 - /<MCP_TOKEN>/passkey registers a passkey; only someone with the token URL can.
 - /login signs in with a registered passkey and sets a signed session cookie for 30 days.
 - /map and /map/data/* need that cookie. /map/knmi-radar passes WMS requests to KNMI with the key kept here.
-- /grafana/* needs it too and goes to the private Grafana app, which trusts X-WEBAUTH-USER from this proxy.
 - Passkeys belong to the host they were registered on: each name in PUBLIC_HOSTS has its own.
   Signed in on one, /passkey/handoff?host=<other> opens the other's /passkey with a 10-minute grant to add one there.
 """
@@ -21,9 +20,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import httpx
 import webauthn
-from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -31,7 +28,6 @@ from starlette.responses import (
     PlainTextResponse,
     RedirectResponse,
     Response,
-    StreamingResponse,
 )
 from starlette.routing import Route
 from webauthn.helpers.structs import (
@@ -44,10 +40,6 @@ from webauthn.helpers.structs import (
 # Each host has its own passkeys: a passkey belongs to the domain it was registered on.
 HOSTS = os.environ.get("PUBLIC_HOSTS", "dawn-meadowbrook-804.fly.dev").split(",")
 PASSKEYS = Path(os.environ.get("PASSKEYS_PATH", "/data/passkeys.json"))
-GRAFANA_URL = os.environ.get("GRAFANA_URL", "http://personal-data-grafana.flycast")
-PROXY_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-# Hop-by-hop and length headers the proxy sets itself.
-HOP_HEADERS = {"host", "connection", "keep-alive", "transfer-encoding", "content-length", "upgrade", "x-webauth-user"}
 SESSION_DAYS = 30
 CHALLENGE_SECONDS = 300
 KNMI_WMS = "https://api.dataplatform.knmi.nl/wms/adaguc-server"
@@ -235,19 +227,6 @@ def map_routes(connect) -> list[Route]:
 
         return wrapper
 
-    grafana_client = httpx.AsyncClient(base_url=GRAFANA_URL, timeout=httpx.Timeout(120, connect=30))
-
-    async def grafana(request: Request) -> Response:
-        """Pass the request to Grafana as the signed-in owner: Grafana trusts the header (auth proxy) and is not public."""
-        headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP_HEADERS]
-        headers.append(("X-WEBAUTH-USER", "tom"))
-        upstream = grafana_client.build_request(
-            request.method, request.url.path, params=request.query_params, headers=headers, content=await request.body()
-        )
-        r = await grafana_client.send(upstream, stream=True)
-        out = {k: v for k, v in r.headers.items() if k.lower() not in HOP_HEADERS}
-        return StreamingResponse(r.aiter_raw(), status_code=r.status_code, headers=out, background=BackgroundTask(r.aclose))
-
     def query(sql: str, params: list) -> list[tuple]:
         with connect() as con:
             return con.execute(sql, params).fetchall()
@@ -335,8 +314,6 @@ def map_routes(connect) -> list[Route]:
 
     return [
         Route("/", guarded(home)),
-        Route("/grafana", guarded(grafana), methods=PROXY_METHODS),
-        Route("/grafana/{path:path}", guarded(grafana), methods=PROXY_METHODS),
         Route("/map", guarded(page)),
         Route("/map/data/location", guarded(location)),
         Route("/map/data/photos", guarded(photos)),

@@ -632,21 +632,11 @@ Every push to `main` that touches `duckdb/` runs `.github/workflows/query-server
 fly tokens create deploy -a dawn-meadowbrook-804 -x 8760h | gh secret set FLY_API_TOKEN_QUERY -R knyghty/personal-data
 ```
 
-### Grafana
+### Custom domain
 
-A custom domain (`<domain>`) is the query server under its own name: the map at `/map` and Grafana at `/grafana`, behind a passkey login. Grafana (`grafana/`, app `personal-data-grafana`) has no public address. The query server proxies `/grafana` to it over the private network (`personal-data-grafana.flycast`) and sets `X-WEBAUTH-USER`, which Grafana trusts as its login. It reads the data through the query server's `POST /sql`: the body is one SQL query, the reply JSON rows, with `Authorization: Bearer <MCP_TOKEN>`. It runs all the time, on a 512 MB machine with a 1 GB volume, so its alert rules are evaluated. The data source and the Trends dashboard are provisioned from `grafana/provisioning`; dashboards changed in Grafana are kept on the volume.
-
-In a panel, the query is the data source's URL `/sql`, method POST, body type raw, the SQL as the body, parser backend, with a `timestamp` column for time series. `${__from:date:YYYY-MM-DD}` and `${__to:date:YYYY-MM-DD}` in the SQL are the dashboard's time range.
-
-Setup:
+A custom domain (`<domain>`) is the query server under its own name: the map at `/map`, behind a passkey login. `POST /sql` answers one SQL query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`.
 
 ```sh
-cd grafana
-fly apps create personal-data-grafana -o personal
-fly volumes create grafana_data -a personal-data-grafana -r ams -s 1
-fly secrets set -a personal-data-grafana MCP_TOKEN=<the query server's> GF_SERVER_ROOT_URL=https://<domain>/grafana/
-fly ips allocate-v6 --private -a personal-data-grafana
-fly deploy --no-public-ips --ha=false
 fly certs add <domain> -a dawn-meadowbrook-804   # then the A and AAAA records it names, at the DNS host
 fly secrets set -a dawn-meadowbrook-804 PUBLIC_HOSTS=<domain>,dawn-meadowbrook-804.fly.dev
 ```
