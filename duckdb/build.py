@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6"]
+# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "pypdf[crypto]==6.1.1"]
 # ///
 """Build the tables in DuckLake from raw/ with the statements in tables.sql.
 
@@ -30,6 +30,7 @@ import time
 from contextlib import closing
 
 import duckdb
+from pypdf import PdfReader
 
 from sync import secret
 
@@ -102,8 +103,19 @@ def reads(stmt: str, tables: list[str]) -> list[str]:
     return [t for t in tables if re.search(rf"(?<![\w.]){re.escape(t)}(?![\w(])", code)]
 
 
+def pdf_pages(path: str) -> list[str]:
+    """The text of each page of the PDF at `path`, for tables.sql. An unreadable file has no pages."""
+    try:
+        return [page.extract_text() or "" for page in PdfReader(path).pages]
+    except Exception as e:  # a damaged or password-protected file must not fail the build
+        print(f"pdf_pages: {path}: {e}", file=sys.stderr)
+        return []
+
+
 def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
+    # DuckDB needs numpy to call a Python function from SQL.
+    con.create_function("pdf_pages", pdf_pages, [duckdb.sqltype("VARCHAR")], duckdb.list_type(duckdb.sqltype("VARCHAR")))
     # read_json can type a timestamp with an offset as one without; cast to TIMESTAMPTZ, that is then read as UTC.
     con.execute("SET TimeZone = 'UTC'")
     # The build reads each table's Parquet files from the bucket once; caching them only takes the memory it needs.

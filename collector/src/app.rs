@@ -84,6 +84,12 @@ pub(crate) struct Config {
     pub degiro_pension: Option<DegiroLogin>,
     /// Origin of the DEGIRO web trader.
     pub degiro_url: String,
+    /// Enable Banking application id, the JWT's `kid`. Without it and the key, the ING source is off.
+    pub enable_banking_app: Option<String>,
+    /// Enable Banking application private key, PEM.
+    pub enable_banking_key: Option<String>,
+    /// Enable Banking API base.
+    pub enable_banking_url: String,
     /// KNMI's FDSN seismology service. Empty turns the source off.
     pub fdsn_url: String,
     /// Token for the GitHub activity source.
@@ -493,12 +499,7 @@ impl Env {
     /// # Errors
     /// A required variable is unset, or the state file cannot be read.
     pub(crate) fn app(&self) -> Result<App> {
-        let http = tri!(
-            Client::builder()
-                .user_agent("personal-data-collector")
-                .timeout(Duration::from_mins(3))
-                .build()
-        );
+        let http = tri!(Self::client());
         let github_api = self.url("GITHUB_API", "https://api.github.com");
         let github = tri!(self.github(http.clone(), &github_api));
         let state_path = self
@@ -516,6 +517,9 @@ impl Env {
             degiro: self.login("DEGIRO"),
             degiro_pension: self.login("DEGIRO_PENSION"),
             degiro_url: "https://trader.degiro.nl".into(),
+            enable_banking_app: self.get("ENABLE_BANKING_APP_ID"),
+            enable_banking_key: self.get("ENABLE_BANKING_KEY"),
+            enable_banking_url: "https://api.enablebanking.com".into(),
             fdsn_url: "https://rdsa.knmi.nl".into(),
             github_activity_token: self.get("GITHUB_ACTIVITY_TOKEN"),
             github_api,
@@ -594,6 +598,20 @@ impl Env {
             store: tri!(Store::try_from(Path::new(&state_path))),
             tasks: TaskTracker::new(),
         })
+    }
+
+    /// The shared HTTP client.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "split out of `app`, which is over `too_many_lines` otherwise"
+    )]
+    fn client() -> Result<Client> {
+        Ok(tri!(
+            Client::builder()
+                .user_agent("personal-data-collector")
+                .timeout(Duration::from_mins(3))
+                .build()
+        ))
     }
 
     /// Check-ins for `SENTRY_DSN`, or none; a bad DSN turns them off.

@@ -1,7 +1,7 @@
 //! Push this Mac's app usage, the app focus of the iPhones and iPads that share Screen Time with it, Biome media
 //! and context records, Claude Code activity, Safari, Firefox and Orion history, Photos metadata, Podcasts play state,
-//! Obsidian note metadata, shell command history and the aircraft polled near home to the collector. launchd runs it
-//! every 15 minutes, and `--flights` every minute.
+//! Obsidian note metadata, shell command history and the aircraft polled near home to the collector, and upload the
+//! files dropped in the inbox folder. launchd runs it every 15 minutes, and `--flights` every minute.
 
 extern crate alloc;
 
@@ -9,6 +9,7 @@ pub mod apple;
 pub mod browser;
 pub mod claude;
 pub mod flights;
+pub mod inbox;
 pub mod obsidian;
 pub mod photos;
 pub mod podcasts;
@@ -19,12 +20,14 @@ mod tests;
 mod tri;
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::fmt::Write as _;
 use core::time::Duration;
 use std::env;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
 use chrono::{SecondsFormat, Utc};
@@ -35,6 +38,7 @@ use serde_json::Value;
 use ureq::Agent;
 
 use crate::flights::{Area, Flights};
+use crate::inbox::Inbox;
 use crate::shell::{History, Shell};
 
 /// Browser visits to send per run; the rest waits for the next run.
@@ -90,6 +94,36 @@ impl Config {
                 .header("Content-Type", "application/json")
                 .send(body)
                 .with_context(|| format!("POST {}", self.url))
+        ));
+        Ok(())
+    }
+
+    /// PUT one inbox file to the collector's document endpoint, next to the ingest endpoint.
+    fn upload(&self, name: &str, content: Vec<u8>) -> Result<()> {
+        let base = self
+            .url
+            .strip_suffix("/screen-time/ingest")
+            .unwrap_or(&self.url);
+        // The name percent-encoded as one path segment.
+        let mut url = format!("{base}/documents/");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                url.push(char::from(byte));
+            } else {
+                tri!(write!(url, "%{byte:02X}"));
+            }
+        }
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_mins(5)))
+            .build()
+            .into();
+        drop(tri!(
+            agent
+                .put(&url)
+                .header("Authorization", &format!("Bearer {}", self.secret))
+                .header("Content-Type", "application/octet-stream")
+                .send(content)
+                .with_context(|| format!("PUT {url}"))
         ));
         Ok(())
     }
@@ -377,6 +411,7 @@ impl Mac<'_> {
     fn run(self, host: &str) -> Result<()> {
         let support = self.support();
         let cfg = tri!(config(&support.join("config.json")));
+        let _sent: Option<()> = tri!(soft("inbox", self.send_inbox(&cfg)));
         let state_path = support.join("state.json");
         let state = tri!(State::try_from(state_path.as_path()));
         let (mut payload, next) = tri!(self.collect(host, &state));
@@ -405,6 +440,28 @@ impl Mac<'_> {
             payload.flights.len(),
             body.len()
         ));
+        Ok(())
+    }
+
+    /// Upload each settled inbox file and move it into `Uploaded`. A failed file stays for the next run.
+    fn send_inbox(self, cfg: &Config) -> Result<()> {
+        let dir = self.home.join(inbox::DIR);
+        let folder = Inbox { dir: &dir };
+        for file in tri!(folder.ready(SystemTime::now())) {
+            let name = file
+                .file_name()
+                .map_or_default(|part| part.to_string_lossy().into_owned());
+            let content = tri!(fs::read(&file).with_context(|| format!("read {}", file.display())));
+            let bytes = content.len();
+            match cfg.upload(&name, content) {
+                Ok(()) => {
+                    let stamp = Utc::now().format("%Y-%m-%d %H.%M.%S").to_string();
+                    drop(tri!(folder.file_away(&file, &stamp)));
+                    log(&format!("inbox: sent {name} ({bytes} bytes)"));
+                }
+                Err(error) => log(&format!("inbox: {name}: {error:#}")),
+            }
+        }
         Ok(())
     }
 

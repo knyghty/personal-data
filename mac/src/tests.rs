@@ -8,12 +8,16 @@ use std::process;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use anyhow::{Error, Result, bail, ensure};
+use core::time::Duration;
+use std::time::SystemTime;
+
+use anyhow::{Context as _, Error, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::{BROWSER_CAP, DEFAULT_URL, Mac, State, config, needs_disk_access, soft};
+use super::{BROWSER_CAP, Config, DEFAULT_URL, Mac, State, config, needs_disk_access, soft};
 use crate::apple::tests::{knowledge_db, sync_db, transition};
 use crate::browser::tests::{places_db, safari_db};
+use crate::inbox;
 use crate::segb::tests::segb_v2;
 use crate::tri;
 
@@ -90,6 +94,39 @@ fn caps_browser_visits_per_push() -> Result<()> {
     );
     let (third, _) = tri!(mac.collect("Mac", &next));
     ensure!(third.browser.is_empty(), "nothing is left");
+    Ok(())
+}
+
+/// An inbox file older than a minute is uploaded with the secret, then moved into `Uploaded`.
+#[test]
+fn uploads_inbox_files() -> Result<()> {
+    let home = temp_dir().join(format!("personal-data-mac-send-{}", process::id()));
+    drop(fs::remove_dir_all(&home));
+    let dir = home.join(inbox::DIR);
+    tri!(fs::create_dir_all(&dir));
+    let file = dir.join("Jaaroverzicht 2025.pdf");
+    tri!(fs::write(&file, "%PDF-1.7"));
+    let past = tri!(
+        SystemTime::now()
+            .checked_sub(Duration::from_mins(5))
+            .context("past")
+    );
+    tri!(tri!(fs::File::options().write(true).open(&file)).set_modified(past));
+    let (url, received) = tri!(fake_collector(200));
+    let cfg = Config {
+        flights: None,
+        secret: "s3cret".into(),
+        url,
+    };
+    tri!(Mac { home: &home }.send_inbox(&cfg));
+    let (auth, body) = tri!(received.recv_timeout(Duration::from_secs(5)));
+    ensure!(auth == "Bearer s3cret", "{auth}");
+    ensure!(body == "%PDF-1.7", "{body}");
+    ensure!(!file.exists(), "moved out of the inbox");
+    ensure!(
+        dir.join("Uploaded/Jaaroverzicht 2025.pdf").exists(),
+        "into Uploaded"
+    );
     Ok(())
 }
 
