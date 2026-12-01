@@ -11,9 +11,8 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 - POST /<token>/rebuild: list the bucket for missing files, then run build.py, and answer when it is done.
 - GET /<token>/status: whether the catalog is readable, the last successful build and the running one, and how
   long the machine has been up and what last kept it awake, as JSON.
-- POST /sql: one read-only query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`; Grafana's
-  data source.
-- /map and /grafana: a map and Grafana behind a passkey login; see web.py.
+- POST /sql: one read-only query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`.
+- /map: a map behind a passkey login; see web.py.
 
 The process exits after IDLE_SECONDS without requests or builds, which stops the machine; the next request
 starts it again.
@@ -265,7 +264,7 @@ def sql_rows(sql: str) -> list[dict]:
 
 
 async def sql(request: Request) -> Response:
-    """One read-only query from the body (plain SQL) as JSON rows, for Grafana. Bearer MCP_TOKEN."""
+    """One read-only query from the body (plain SQL) as JSON rows. Bearer MCP_TOKEN."""
     if request.headers.get("authorization") != f"Bearer {TOKEN}":
         return PlainTextResponse("unauthorized\n", status_code=401)
     text = (await request.body()).decode()
