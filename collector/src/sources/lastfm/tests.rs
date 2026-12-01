@@ -28,6 +28,8 @@ struct Seen {
     loved: &'static str,
     /// Serve a now playing track on top of the first page.
     now_playing: bool,
+    /// Refuse every call as the key's account has no Pro subscription.
+    pro_required: bool,
     /// Every query received.
     queries: Vec<HashMap<String, String>>,
     /// Scrobble times, any order.
@@ -96,6 +98,10 @@ async fn setup(scrobbles: Vec<i64>) -> (Arc<App>, testing::Shared, Fake) {
         {
             let body = json!({"error": 29_u64, "message": "Rate Limit Exceeded"});
             return (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+        }
+        if seen.pro_required {
+            let body = json!({"error": 33_u64, "message": "Pro Required - The owner of this API key must have an active Pro subscription to call this method."});
+            return (StatusCode::FORBIDDEN, Json(body)).into_response();
         }
         if seen.temporary > 0 {
             seen.temporary = seen.temporary.saturating_sub(1);
@@ -410,6 +416,31 @@ async fn rate_limit_stops_the_run_and_keeps_progress() -> Result<()> {
     ensure!(
         tri!(committed(&recorded)) == all,
         "every scrobble committed"
+    );
+    Ok(())
+}
+
+/// Without Pro on the key's account, both runs skip after one request each, commit nothing and keep the backfill
+/// window, so collection resumes once the account has Pro.
+#[tokio::test]
+async fn pro_required_is_skipped_without_failing() -> Result<()> {
+    let (app, recorded, fake) = setup(vec![T0]).await;
+    lock(&fake).pro_required = true;
+    tri!(Lastfm.hourly(&app).await);
+    tri!(Lastfm.daily(&app).await);
+    ensure!(queries(&fake).len() == 2, "one request per run, no retries");
+    ensure!(lock(&recorded).trees.is_empty(), "nothing committed");
+    ensure!(
+        app.store
+            .get::<Window>(WINDOW_KEY)
+            .is_some_and(|window| window.page == 1),
+        "the backfill window is kept"
+    );
+    lock(&fake).pro_required = false;
+    tri!(Lastfm.hourly(&app).await);
+    ensure!(
+        tri!(committed(&recorded)) == [T0],
+        "resumes once Pro is back"
     );
     Ok(())
 }

@@ -4,6 +4,7 @@
 mod tests;
 
 use alloc::sync::Arc;
+use core::fmt::{self, Display, Formatter};
 use core::slice;
 use core::time::Duration;
 use std::collections::HashMap;
@@ -52,6 +53,18 @@ const SOURCE: &str = "lastfm";
 /// The backfill window being paged, present while one is unfinished.
 const WINDOW_KEY: &str = "lastfm/window";
 
+/// Last.fm refused the call because the account that owns the API key has no Pro subscription. Since 1 December 2026
+/// every read method needs Pro; only scrobbling and auth do not. The runs skip quietly until the account has Pro again,
+/// so this does not fail the run and the deploy's smoke run. Raise it with `anyhow::Error::msg`.
+#[derive(Debug)]
+struct ProRequired(String);
+
+impl Display for ProRequired {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The Last.fm API for the configured user.
 struct Api<'app> {
     /// The app, for its HTTP client, configuration and store.
@@ -64,7 +77,8 @@ struct Api<'app> {
 
 impl<'app> Api<'app> {
     /// Call `method` for the configured user. Returns the body and the request without the key.
-    /// Retries 5xx and temporary errors, and fails with `RateLimited` on error 29 or a 429.
+    /// Retries 5xx and temporary errors, fails with `RateLimited` on error 29 or a 429, and with `ProRequired` when the
+    /// key's account needs Pro.
     async fn get(&self, method: &str, extra: &[(&str, String)]) -> Result<(String, Value)> {
         let mut params = vec![("user", self.user.clone())];
         params.extend_from_slice(extra);
@@ -100,6 +114,11 @@ impl<'app> Api<'app> {
             let message = format!("{method} {status}: {snippet}");
             if code == Some(29) || status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(Error::msg(RateLimited(message)));
+            }
+            // The error code for "Pro Required" is not documented, so match the message.
+            let lower = text.to_lowercase();
+            if lower.contains("pro required") || lower.contains("active pro subscription") {
+                return Err(Error::msg(ProRequired(message)));
             }
             let temporary = status.is_server_error() || matches!(code, Some(8 | 11 | 16));
             if !temporary || attempt == RETRIES {
@@ -198,6 +217,12 @@ impl Source for Lastfm {
                 info!("lastfm: rate limited, skipping the daily snapshots: {error}");
                 Ok(())
             }
+            Err(error) if error.is::<ProRequired>() => {
+                warn!(
+                    "lastfm: the API key's account needs Last.fm Pro, skipping the daily snapshots: {error}"
+                );
+                Ok(())
+            }
             other => other,
         }
     }
@@ -247,6 +272,12 @@ impl Source for Lastfm {
         match result {
             Err(error) if error.is::<RateLimited>() => {
                 info!("lastfm: rate limited, resuming next run: {error}");
+                Ok(())
+            }
+            Err(error) if error.is::<ProRequired>() => {
+                warn!(
+                    "lastfm: the API key's account needs Last.fm Pro, skipping scrobbles: {error}"
+                );
                 Ok(())
             }
             other => other,
