@@ -25,6 +25,7 @@ import time
 STARTED = time.time()  # before the imports, which are a good part of a cold start
 
 import asyncio
+import hashlib
 import os
 import re
 import subprocess
@@ -231,8 +232,38 @@ def fetch_sql() -> None:
                     dst.write(src.read())
 
 
-def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
-    """Download `paths`, list the bucket when asked or once a day, then run build.py from ROOT."""
+def fingerprint() -> str:
+    """What the tables are built from besides raw/: the statements, the files they read and the build code."""
+    h = hashlib.sha256()
+    for path in (
+        os.path.join(ROOT, "duckdb", "tables.sql"),
+        os.path.join(ROOT, "duckdb", "watchlist.json"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.py"),
+    ):
+        try:
+            with open(path, "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"missing")
+    return h.hexdigest()
+
+
+def up_to_date(downloaded: int, stamp: str) -> bool:
+    """Whether the last build succeeded on these same files and statements, less than a day ago.
+
+    Most wakes are a query, and the catch-up build they start used to take 1.5 minutes or more (24 seconds just to
+    attach the catalog) to rebuild nothing, keeping the machine up for that long. Tables that read the date, such as
+    day, already change only when their files do; the daily merge of small files waits for the next real build.
+    """
+    if downloaded or not os.path.exists(BUILT) or time.time() - os.path.getmtime(BUILT) > RECONCILE_SECONDS:
+        return False
+    with open(BUILT) as f:
+        return f.read().strip() == stamp
+
+
+def build_sync(paths: list[str], reconcile: bool = False, force: bool = False) -> tuple[int, str]:
+    """Download `paths`, list the bucket when asked or once a day, then run build.py from ROOT unless nothing it
+    reads changed since the last successful build, or `force`."""
     global build_started, last_exit, catalog_generation
     with build_lock, sentry_sdk.start_transaction(op="build", name="ingest and build") as txn:
         txn.set_data("paths", len(paths))
@@ -252,6 +283,11 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
         # The build's output goes straight to the machine's log, so a build that is killed still shows how far it got.
         with sentry_sdk.start_span(op="http.client", name="fetch tables.sql"):
             fetch_sql()
+        stamp = fingerprint()
+        if not force and up_to_date(got, stamp):
+            txn.set_data("skipped", True)
+            print("build: skipped, nothing changed since the last build", file=sys.stderr, flush=True)
+            return 0, "ok, nothing changed\n"
         env = {
             **os.environ,
             "TABLES_SQL": os.path.join(ROOT, "duckdb", "tables.sql"),
@@ -263,6 +299,13 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
             "SENTRY_BAGGAGE": sentry_sdk.get_baggage() or "",
         }
         build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.py")
+        if os.path.exists(BUILT):
+            # Until this build succeeds, the next one must run, even after a crash or a deploy cuts it short (its
+            # files are downloaded by then). The time of the last success stays for /status.
+            succeeded = os.path.getmtime(BUILT)
+            with open(BUILT, "w"):
+                pass
+            os.utime(BUILT, (succeeded, succeeded))
         build_started = time.time()
         try:
             # At a lower priority, so a query that woke the machine is not slowed down by the catch-up build.
@@ -278,8 +321,8 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
         last_exit = code
         txn.set_status("ok" if code == 0 else "internal_error")
         if code == 0:
-            with open(BUILT, "w"):
-                pass
+            with open(BUILT, "w") as f:
+                f.write(stamp)
     return code, "build failed, see the log\n" if code else "ok\n"
 
 
@@ -333,7 +376,7 @@ async def sql(request: Request) -> Response:
 
 
 async def rebuild(request: Request) -> PlainTextResponse:
-    code, log = await asyncio.to_thread(build_sync, [], True)
+    code, log = await asyncio.to_thread(build_sync, [], True, True)
     return PlainTextResponse(log, status_code=500 if code else 200)
 
 
