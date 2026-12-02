@@ -190,6 +190,7 @@ def run_query(sql: str, max_rows: int, span) -> str:
     text = "\n".join(out)
     span.set_data("rows", len(rows))
     span.set_data("chars", len(text))
+    span.set_data("server_peak_mb", telemetry.peak_mb())
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "\n… output cut at 60,000 characters"
     elif len(rows) > max_rows:

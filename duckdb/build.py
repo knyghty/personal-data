@@ -284,6 +284,8 @@ def main() -> int:
     with sentry_sdk.start_transaction(txn):
         code = build()
         txn.set_status("ok" if code == 0 else "internal_error")
+        # To size the machine: the build holds the most memory of anything on it.
+        txn.set_data("peak_rss_mb", telemetry.peak_mb())
     return code
 
 
