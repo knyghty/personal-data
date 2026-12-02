@@ -634,6 +634,8 @@ Sentry alerts reach the same routine, so it also hears about what is not a colle
 
 Without `SENTRY_CLIENT_SECRET` the endpoint answers 404.
 
+The routine has no Fly token. For a stopped, crashed or undersized machine or a bad release it starts the `fly-ops` workflow, which runs one of a fixed set of `fly` operations (status, start, restart, memory, vm size, rollback) on either app with the deploy tokens in the repo's `production` environment. The repo is public and so are its job logs, so the workflow never runs `fly logs`.
+
 ## Overlap between sources
 
 The raw files keep every copy, because the sources disagree in detail and timing. When you query, use the most direct source and drop the copies. Home Assistant holds the least detail, so it is always the copy to drop:
