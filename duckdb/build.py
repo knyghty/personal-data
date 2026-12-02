@@ -135,7 +135,9 @@ def connect() -> duckdb.DuckDBPyConnection:
     # mode one reader that never finishes stalls every build and, through the build's pending write, every query.
     with closing(sqlite3.connect(CATALOG, timeout=60)) as db:
         db.execute("PRAGMA journal_mode = WAL")
-    con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS lake (DATA_PATH '{DATA}'); USE lake")
+    # No data inlining: small inserts would go into the catalog, and DuckLake 1.5.6 cannot read JSON[] columns back
+    # from there ("Failed to read inlined data ... Malformed JSON").
+    con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS lake (DATA_PATH '{DATA}', DATA_INLINING_ROW_LIMIT 0); USE lake")
     con.execute("CREATE SCHEMA IF NOT EXISTS staging")
     con.execute("CREATE TABLE IF NOT EXISTS staging._ingested (tbl VARCHAR, digest VARCHAR, filename VARCHAR)")
     con.execute("CREATE TABLE IF NOT EXISTS staging._built (tbl VARCHAR, digest VARCHAR, inputs VARCHAR)")

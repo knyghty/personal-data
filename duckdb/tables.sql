@@ -1244,7 +1244,7 @@ FROM r JOIN ah_receipt a ON a.id = r.receipt_id, unnest(r.products) AS t(p);
 -- incremental: raw/screen_time/push/**/*.json
 CREATE OR REPLACE TABLE staging.screen_time_push AS
 SELECT filename, sent_at, host, devices, mac_usage, focus, claude, media, browser, photos, photo_labels, podcasts, shell,
-       obsidian, flights
+       obsidian, flights  -- in Parquet only: rows inlined in the catalog came back as malformed JSON
 FROM read_json($files,
                columns = {sent_at: 'TIMESTAMPTZ', host: 'VARCHAR', devices: 'JSON[]', mac_usage: 'JSON[]', focus: 'JSON[]',
                           claude: 'JSON[]', media: 'JSON[]', browser: 'JSON[]', photos: 'JSON[]', photo_labels: 'JSON[]',

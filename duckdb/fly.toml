@@ -37,9 +37,9 @@ kill_timeout = "300s"
   source = "data"
   destination = "/data"
 
-# Shared CPUs cost about 40% less than a performance core. The machine runs only for the hourly build and for queries,
-# and four shared vCPUs earn enough burst for a build of a few minutes on one core each hour.
+# Builds keep one core busy for minutes. On shared-cpu-4x Fly throttled them to a tenth of that (steal 3.6 of 4 vCPUs)
+# and steps took 10 times as long, so the machine stays on a performance core.
 # Memory peaked at 2.4 GB over a week (DuckDB limited to 2 GB for builds), so 4 GB stays.
 [[vm]]
-  size = "shared-cpu-4x"
+  size = "performance-1x"
   memory = "4gb"
