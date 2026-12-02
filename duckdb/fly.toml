@@ -19,6 +19,8 @@ kill_timeout = "300s"
   DUCKDB_BUILD_MEMORY_LIMIT = "2GB"
   # Idle this long, the server exits and the machine stops. It is woken about once an hour by the collector's run.
   IDLE_SECONDS = "180"
+  # SENTRY_DSN (a secret) turns on traces; see telemetry.py. This hides the SDK's setup hint in the log.
+  SENTRY_AGENT_HINTS = "0"
 
 [http_service]
   internal_port = 8080

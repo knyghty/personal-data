@@ -22,7 +22,7 @@ use std::env;
 use anyhow::Result;
 use futures_util::future::select;
 use sentry::ClientOptions;
-use sentry::integrations::tracing::layer as sentry_layer;
+use sentry::integrations::tracing::{default_span_filter, layer as sentry_layer};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::signal::ctrl_c;
@@ -36,14 +36,20 @@ use crate::app::Env;
 
 fn main() -> Result<()> {
     // Sentry must start before the async runtime. Keep the guard alive until exit so queued events are flushed.
-    let mut options = ClientOptions::new().maybe_release(sentry::release_name!());
+    // Every run and push is traced: a few hundred transactions a day.
+    let mut options = ClientOptions::new()
+        .maybe_release(sentry::release_name!())
+        .traces_sample_rate(1.0);
     options.dsn = env::var("SENTRY_DSN").ok().and_then(|dsn| dsn.parse().ok());
     let _sentry = sentry::init(options);
     tracing_subscriber::registry()
         .with(fmt::layer().with_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         ))
-        .with(sentry_layer())
+        // Only this crate's spans become Sentry spans; a dependency's info span would start transactions of its own.
+        .with(sentry_layer().span_filter(|meta| {
+            meta.target().starts_with("collector") && default_span_filter(meta)
+        }))
         .init();
     let runtime = tri!(Builder::new_multi_thread().enable_all().build());
     let served = runtime.block_on(async {
