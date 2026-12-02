@@ -53,7 +53,7 @@ Sources and types:
 
 ## How it runs
 
-The collector is one Fly.io app (`glimmering-voice-610`) with a 1 GB volume for cursors and tokens. When the machine is idle, Fly stops it. When a request arrives, Fly starts it. A second, tiny scheduled machine calls `POST /admin/run` about once an hour. That run pulls every source and takes the daily snapshots once a day. Cursors move only after a successful upload, so the next run pulls a missed hour. After each upload, the collector calls the query server's `POST /<token>/ingest` with the new paths (`INGEST_URL`).
+The collector is one Fly.io app (`glimmering-voice-610`) with a 1 GB volume for cursors and tokens. When the machine is idle, Fly stops it. When a request arrives, Fly starts it. A second, tiny scheduled machine calls `POST /admin/run` about once an hour. That run pulls every source and takes the daily snapshots once a day. Cursors move only after a successful upload, so the next run pulls a missed hour. During a run, after each upload, the collector calls the query server's `POST /<token>/ingest` with the new paths (`INGEST_URL`). Files pushed between runs (screen time, Apple Health, webhooks) are queued and named in the next run's call instead, because every ingest call wakes the query server for a build of several minutes. If the collector stops first, the queue is lost, but the query server lists the bucket on its first build after a start. Set `INGEST_EVERY_SAVE` to call ingest for every file again.
 
 Endpoints:
 

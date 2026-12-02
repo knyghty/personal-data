@@ -1,5 +1,7 @@
 //! Tests against the fake bucket and ingest route.
 
+use core::sync::atomic::Ordering;
+
 use anyhow::{Result, ensure};
 
 use crate::storage::File;
@@ -115,5 +117,33 @@ async fn uploads_a_file_added_by_hand() -> Result<()> {
         "one ingest call"
     );
     drop(seen);
+    Ok(())
+}
+
+/// With `defer_ingest`, a file stored outside a run is only queued; the next run's call names it.
+#[tokio::test]
+async fn defers_ingest_outside_a_run() -> Result<()> {
+    let (api, recorded) = testing::fake_github().await;
+    let app = testing::app(&api);
+    app.raw.defer_ingest.store(true, Ordering::SeqCst);
+    let _queued = tri!(app.save(&[file("raw/push/1.json", "{}")], "push").await);
+    ensure!(
+        testing::lock(&recorded).trees.is_empty(),
+        "no ingest call outside a run"
+    );
+    {
+        let _running = app.raw.start_run();
+        let _sent = tri!(app.save(&[file("raw/poll/2.json", "{}")], "poll").await);
+    };
+    ensure!(
+        testing::lock(&recorded).trees == vec![vec!["raw/push/1.json", "raw/poll/2.json"]],
+        "the run's call names the queued file too"
+    );
+    let _flushed = tri!(app.save(&[file("raw/push/3.json", "{}")], "push").await);
+    app.raw.flush().await;
+    ensure!(
+        testing::lock(&recorded).trees.last() == Some(&vec!["raw/push/3.json".to_owned()]),
+        "flush names what is queued"
+    );
     Ok(())
 }

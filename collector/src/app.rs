@@ -2,6 +2,7 @@
 
 use alloc::sync::Arc;
 use core::str::FromStr;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::env::Vars;
@@ -409,7 +410,12 @@ impl App {
     /// Run the due jobs, count the failures and escalate the persistent ones.
     pub(crate) async fn run(&self, force_daily: bool) -> Report {
         let check_in = self.cron.start(&self.http).await;
-        let report = self.run_jobs(force_daily).await;
+        let report = {
+            let _running = self.raw.start_run();
+            let report = self.run_jobs(force_daily).await;
+            self.raw.flush().await;
+            report
+        };
         let persistent = self.persistent(&report);
         self.cron
             .finish(&self.http, &check_in, persistent.is_empty())
@@ -705,6 +711,10 @@ impl Env {
             ),
             http,
             ingest_url: self.get("INGEST_URL"),
+            // INGEST_EVERY_SAVE calls ingest for every file again, waking the query server each time.
+            defer_ingest: AtomicBool::new(self.get("INGEST_EVERY_SAVE").is_none()),
+            pending: Mutex::default(),
+            runs: AtomicUsize::new(0),
         })
     }
 
