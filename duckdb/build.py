@@ -178,6 +178,14 @@ def connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
+def existing(con: duckdb.DuckDBPyConnection) -> set[str]:
+    """Every table in the lake, by name and by schema.name."""
+    rows = con.execute(
+        "SELECT table_name, schema_name || '.' || table_name FROM duckdb_tables() WHERE database_name = 'lake'"
+    ).fetchall()
+    return {name for row in rows for name in row}
+
+
 def exists(con: duckdb.DuckDBPyConnection, name: str) -> bool:
     found = con.execute(
         "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND "
@@ -258,6 +266,9 @@ def build() -> int:
     with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
         con = connect()
     built = {r[0]: (r[1], r[2]) for r in con.execute("SELECT tbl, digest, inputs FROM staging._built").fetchall()}
+    # Asking the catalog whether a table exists after a commit reloads the whole catalog, about 25 seconds each time:
+    # read the tables once and keep the set up to date instead.
+    present = existing(con)
     tables: list[str] = []
     names: dict[str, list[str]] = {}  # variables and macros, with the globs they read
     definitions: dict[str, str] = {}  # their statements, with those of the variables and macros they use
@@ -287,8 +298,9 @@ def build() -> int:
                 static = not patterns and not deps
                 # A table built by two statements, the second reading the first, keeps a record per statement.
                 record = f"{name}#{tables.count(name)}"
-                if static or built.get(record) != (key, seen) or rebuilt & set(deps) or not exists(con, name):
+                if static or built.get(record) != (key, seen) or rebuilt & set(deps) or name not in present:
                     create(con, text, name, create_m.group(2))
+                    present.add(name)
                     con.execute("DELETE FROM staging._built WHERE tbl = ?", [record])
                     con.execute("INSERT INTO staging._built VALUES (?, ?, ?)", [record, key, seen])
                     rebuilt.add(name)
