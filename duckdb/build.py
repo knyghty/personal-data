@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "pypdf[crypto]==6.1.1"]
+# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "sentry-sdk==2.77.0"]
 # ///
 """Build the tables in DuckLake from raw/ with the statements in tables.sql.
 
@@ -30,8 +30,10 @@ import time
 from contextlib import closing
 
 import duckdb
+import sentry_sdk
 from pypdf import PdfReader
 
+import telemetry
 from sync import secret
 
 SQL =os.environ.get("TABLES_SQL", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.sql"))
@@ -215,7 +217,19 @@ def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) 
 
 
 def main() -> int:
-    con = connect()
+    """Build every table, as one Sentry transaction in the server's build trace when it passes SENTRY_TRACE."""
+    telemetry.init("build")
+    headers = {"sentry-trace": os.environ.get("SENTRY_TRACE", ""), "baggage": os.environ.get("SENTRY_BAGGAGE", "")}
+    txn = sentry_sdk.continue_trace(headers, op="build.tables", name="build.py")
+    with sentry_sdk.start_transaction(txn):
+        code = build()
+        txn.set_status("ok" if code == 0 else "internal_error")
+    return code
+
+
+def build() -> int:
+    with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
+        con = connect()
     built = {r[0]: (r[1], r[2]) for r in con.execute("SELECT tbl, digest, inputs FROM staging._built").fetchall()}
     tables: list[str] = []
     names: dict[str, list[str]] = {}  # variables and macros, with the globs they read
@@ -228,6 +242,9 @@ def main() -> int:
         started = time.monotonic()
         create_m, comment_m = CREATE.search(stmt), COMMENT.search(stmt)
         name = create_m.group(1) if create_m else comment_m.group(1) if comment_m else None
+        # One span per table statement; comments, macros and variables are too quick to be worth one.
+        span = sentry_sdk.start_span(op="build.table", name=name) if create_m and name else None
+        was_rebuilt, was_failed = name in rebuilt, len(failed)
         try:
             # Macros live in this session only, so they never add a snapshot to the catalog.
             text = stmt.replace("CREATE OR REPLACE MACRO", "CREATE OR REPLACE TEMP MACRO")
@@ -273,6 +290,12 @@ def main() -> int:
             print(line, file=sys.stderr)
         if create_m and name:
             tables.append(name)
+        if span:
+            span.set_data("rebuilt", name in rebuilt and not was_rebuilt)
+            span.set_data("incremental", bool(MARKER.search(stmt)))
+            if len(failed) > was_failed:
+                span.set_status("internal_error")
+            span.finish()
         if (took := time.monotonic() - started) > 5:
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KB on Linux, bytes on macOS
             print(f"  {took:.0f}s, peak {peak >> 10} MB: {stmt.splitlines()[-1][:80]}", file=sys.stderr, flush=True)
@@ -281,7 +304,8 @@ def main() -> int:
         with open(path + ".tmp", "w") as f:
             f.write("".join(line + "\n" for line in failed))
         os.replace(path + ".tmp", path)
-    compact(con)
+    with sentry_sdk.start_span(op="build.compact", name="compact"):
+        compact(con)
     con.close()
     return 1 if failed else 0
 

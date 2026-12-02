@@ -1,0 +1,60 @@
+"""Send traces to Sentry when SENTRY_DSN is set; without it every call here is a no-op.
+
+The server's routes sit under the MCP token, so every event is scrubbed of it before it leaves the machine. MCP
+requests that call no tool (pings, tools/list) are dropped: clients send them all day and they say nothing about speed.
+"""
+
+import json
+import os
+import time
+
+import sentry_sdk
+
+TOKEN = os.environ.get("MCP_TOKEN", "")
+TOOL_OP = "mcp.tool"
+
+
+def scrub(event, hint):
+    if not TOKEN:
+        return event
+    return json.loads(json.dumps(event, default=str).replace(TOKEN, "<token>"))
+
+
+def keep_transaction(event, hint):
+    name = event.get("transaction") or ""
+    if name.endswith("/mcp") and not any(s.get("op") == TOOL_OP for s in event.get("spans") or []):
+        return None
+    return scrub(event, hint)
+
+
+def sample(context) -> float:
+    scope = context.get("asgi_scope") or {}
+    # The health check is CI's and the deploy's; it costs nothing worth timing.
+    return 0.0 if scope.get("path") == "/health" else 1.0
+
+
+def init(component: str) -> None:
+    sentry_sdk.init(
+        dsn=os.environ.get("SENTRY_DSN") or None,
+        traces_sampler=sample,
+        before_send=scrub,
+        before_send_transaction=keep_transaction,
+        send_default_pii=False,
+        # The release is the deployed image; Fly sets the image ref.
+        release=os.environ.get("FLY_IMAGE_REF", "").rsplit(":", 1)[-1] or None,
+        server_name=component,
+    )
+    sentry_sdk.set_tag("component", component)
+
+
+def boot_time() -> float:
+    """When the machine booted, as a Unix time: on Fly a stopped machine starts a fresh VM, so this is the wake."""
+    with open("/proc/uptime") as f:
+        return time.time() - float(f.read().split()[0])
+
+
+def process_start() -> float:
+    """When this process started, as a Unix time."""
+    with open("/proc/self/stat") as f:
+        ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+    return boot_time() + ticks / os.sysconf("SC_CLK_TCK")

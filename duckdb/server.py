@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "uvicorn==0.37.0", "webauthn==3.0.1"]
+# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "sentry-sdk==2.77.0", "uvicorn==0.37.0", "webauthn==3.0.1"]
 # ///
 """Serve the DuckLake tables as a remote MCP server and update them as raw files arrive.
 
@@ -14,9 +14,15 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 - POST /sql: one read-only query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`.
 - /map: a map behind a passkey login; see web.py.
 
+With SENTRY_DSN set, tool calls, builds and each wake are traced in Sentry; see telemetry.py.
+
 The process exits after IDLE_SECONDS without requests or builds, which stops the machine; the next request
 starts it again.
 """
+
+import time
+
+STARTED = time.time()  # before the imports, which are a good part of a cold start
 
 import asyncio
 import os
@@ -24,11 +30,17 @@ import re
 import subprocess
 import sys
 import threading
-import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+
+import telemetry
+
+# Before Starlette is imported, so its integration traces every request.
+telemetry.init("query-server")
 
 import duckdb
 import httpx
+import sentry_sdk
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -79,6 +91,11 @@ def connect() -> duckdb.DuckDBPyConnection:
     # Relative paths such as raw/... are checked against allowed_directories from the working directory.
     if os.getcwd() != ROOT and os.path.isdir(ROOT):
         os.chdir(ROOT)
+    with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
+        return _connect()
+
+
+def _connect() -> duckdb.DuckDBPyConnection:
     # ponytail: each query may use the full memory limit, so many heavy queries at once could exhaust the machine;
     # share a limit between them if that happens.
     con = duckdb.connect(
@@ -105,7 +122,7 @@ def connect() -> duckdb.DuckDBPyConnection:
 @mcp.tool()
 def tables() -> str:
     """List every table with its description and columns, and when the data was last built."""
-    with connect() as con:
+    with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="tables"), connect() as con:
         built = con.execute("SELECT max(built_at) FROM build_info").fetchall()[0][0]
         rows = con.execute(
             """
@@ -129,21 +146,33 @@ def query(sql: str, max_rows: int = 200) -> str:
     Returns at most `max_rows` rows (and about 60,000 characters); say so and aggregate instead of
     raising it when you need many rows. Queries are cancelled after two minutes.
     """
+    with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="query") as span:
+        span.set_data("db.query.text", sql[:2000])
+        span.set_data("max_rows", max_rows)
+        return run_query(sql, max_rows, span)
+
+
+def run_query(sql: str, max_rows: int, span) -> str:
     with connect() as con:
         timer = threading.Timer(QUERY_TIMEOUT, con.interrupt)
         timer.start()
         try:
-            cur = con.execute(sql)
-            if cur.description is None:
-                return "OK"
-            header = "\t".join(d[0] for d in cur.description)
-            rows = cur.fetchmany(max_rows + 1)
+            with sentry_sdk.start_span(op="db.query", name="execute"):
+                cur = con.execute(sql)
+                if cur.description is None:
+                    return "OK"
+                header = "\t".join(d[0] for d in cur.description)
+                rows = cur.fetchmany(max_rows + 1)
         except duckdb.Error as e:
+            span.set_status("internal_error")
+            span.set_data("error", str(e)[:500])
             return f"Error: {e}"
         finally:
             timer.cancel()
     out = [header] + ["\t".join("" if v is None else str(v) for v in row) for row in rows[:max_rows]]
     text = "\n".join(out)
+    span.set_data("rows", len(rows))
+    span.set_data("chars", len(text))
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "\n… output cut at 60,000 characters"
     elif len(rows) > max_rows:
@@ -189,25 +218,33 @@ def fetch_sql() -> None:
 def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
     """Download `paths`, list the bucket when asked or once a day, then run build.py from ROOT."""
     global build_started, last_exit
-    with build_lock:
-        con = sync.connect()
-        got = sync.download(con, sync.keys(paths))
+    with build_lock, sentry_sdk.start_transaction(op="build", name="ingest and build") as txn:
+        txn.set_data("paths", len(paths))
+        with sentry_sdk.start_span(op="sync.download", name="download ingested files"):
+            con = sync.connect()
+            got = sync.download(con, sync.keys(paths))
         marker = os.path.join(ROOT, ".reconciled")
         due = not os.path.exists(marker) or time.time() - os.path.getmtime(marker) > RECONCILE_SECONDS
         if reconcile or due:
-            got += sync.reconcile(con)
+            with sentry_sdk.start_span(op="sync.reconcile", name="list the bucket for missing files"):
+                got += sync.reconcile(con)
             with open(marker, "w"):
                 pass
         con.close()
+        txn.set_data("downloaded", got)
         print(f"sync: {got} files downloaded", file=sys.stderr, flush=True)
         # The build's output goes straight to the machine's log, so a build that is killed still shows how far it got.
-        fetch_sql()
+        with sentry_sdk.start_span(op="http.client", name="fetch tables.sql"):
+            fetch_sql()
         env = {
             **os.environ,
             "TABLES_SQL": os.path.join(ROOT, "duckdb", "tables.sql"),
             "LAKE_CATALOG": CATALOG,
             "LAKE_DATA": LAKE_DATA,
             "BUILD_FAILURES": FAILURES,
+            # build.py continues this trace, so its tables show under this build.
+            "SENTRY_TRACE": sentry_sdk.get_traceparent() or "",
+            "SENTRY_BAGGAGE": sentry_sdk.get_baggage() or "",
         }
         build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.py")
         build_started = time.time()
@@ -220,6 +257,7 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
         finally:
             build_started = None
         last_exit = code
+        txn.set_status("ok" if code == 0 else "internal_error")
         if code == 0:
             with open(BUILT, "w"):
                 pass
@@ -396,8 +434,29 @@ def watchdog() -> None:
             )
 
 
+def report_start() -> None:
+    """Send how long the wake took, from the machine's boot to the server being ready, as one transaction."""
+    ready = time.time()
+    try:
+        boot, process = telemetry.boot_time(), telemetry.process_start()
+    except OSError:  # not Linux
+        return
+    at = lambda t: datetime.fromtimestamp(t, UTC)  # noqa: E731
+    txn = sentry_sdk.start_transaction(op="server.start", name="cold start", start_timestamp=at(boot))
+    for op, name, start, end in (
+        ("vm.boot", "machine boot to process start", boot, process),
+        ("python.start", "interpreter start", process, STARTED),
+        ("python.import", "imports and init", STARTED, IMPORTED),
+        ("app.start", "app startup", IMPORTED, ready),
+    ):
+        txn.start_child(op=op, name=name, start_timestamp=at(start)).finish(end_timestamp=at(end))
+    txn.finish(end_timestamp=at(ready))
+    print(f"started: boot to ready {ready - boot:.1f}s, imports {IMPORTED - STARTED:.1f}s", file=sys.stderr, flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app: Starlette):
+    report_start()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
     # Catch up on files that arrived while the machine was stopped or restarting.
@@ -425,6 +484,7 @@ app = Starlette(
     ],
     lifespan=lifespan,
 )
+IMPORTED = time.time()
 
 if __name__ == "__main__":
     config = uvicorn.Config(

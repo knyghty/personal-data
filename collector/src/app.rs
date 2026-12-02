@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
-use tracing::{error, info, warn};
+use tracing::{Instrument as _, error, info, info_span, warn};
 
 use crate::freshness::{self, Freshness};
 use crate::github::GitHub;
@@ -249,7 +249,14 @@ impl App {
 
     /// Run one source's daily job and, when it succeeds, remember `now` as its last run.
     async fn daily(&self, source: &dyn sources::Source, now: DateTime<Utc>) -> (String, Value) {
-        let result = source.daily(self).await;
+        let result = source
+            .daily(self)
+            .instrument(info_span!(
+                "daily",
+                "sentry.op" = "collector.daily",
+                "sentry.name" = source.name()
+            ))
+            .await;
         if result.is_ok() {
             let stored = self
                 .store
@@ -410,21 +417,14 @@ impl App {
 
     /// Run the due jobs, count the failures and escalate the persistent ones.
     pub(crate) async fn run(&self, force_daily: bool) -> Report {
-        let check_in = self.cron.start(&self.http).await;
-        let report = {
-            let _running = self.raw.start_run();
-            let report = self.run_jobs(force_daily).await;
-            self.raw.flush().await;
-            report
-        };
-        let persistent = self.persistent(&report);
-        self.cron
-            .finish(&self.http, &check_in, persistent.is_empty())
-            .await;
-        for streak in &persistent {
-            self.escalate(&streak.0, streak.1).await;
-        }
-        report
+        // One Sentry transaction per run, with a span per job, for how long each source takes.
+        let span = info_span!(
+            "run",
+            "sentry.op" = "collector.run",
+            "sentry.name" = "run",
+            force_daily
+        );
+        self.run_steps(force_daily).instrument(span).await
     }
 
     /// Run every source's hourly job concurrently, then the daily jobs that are due.
@@ -432,7 +432,14 @@ impl App {
         let started = Instant::now();
         let all = sources::all();
         let hourly = join_all(all.iter().map(async move |source| {
-            let result = source.hourly(self).await;
+            let result = source
+                .hourly(self)
+                .instrument(info_span!(
+                    "hourly",
+                    "sentry.op" = "collector.hourly",
+                    "sentry.name" = source.name()
+                ))
+                .await;
             (
                 source.name().to_owned(),
                 outcome(source.name(), "hourly", result),
@@ -456,6 +463,32 @@ impl App {
             hourly: hourly.into_iter().collect(),
             seconds: started.elapsed().as_secs_f64(),
         }
+    }
+
+    /// The run itself, inside the run's span.
+    async fn run_steps(&self, force_daily: bool) -> Report {
+        let check_in = self.cron.start(&self.http).await;
+        let report = {
+            let _running = self.raw.start_run();
+            let report = self.run_jobs(force_daily).await;
+            self.raw
+                .flush()
+                .instrument(info_span!(
+                    "flush",
+                    "sentry.op" = "collector.ingest",
+                    "sentry.name" = "ingest call"
+                ))
+                .await;
+            report
+        };
+        let persistent = self.persistent(&report);
+        self.cron
+            .finish(&self.http, &check_in, persistent.is_empty())
+            .await;
+        for streak in &persistent {
+            self.escalate(&streak.0, streak.1).await;
+        }
+        report
     }
 
     /// Store `files` in the bucket and tell the query server. Returns the first file's key, or `None` when there is
