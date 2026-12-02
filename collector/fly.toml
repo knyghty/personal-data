@@ -14,6 +14,7 @@ kill_timeout = "300s"
   HA_BACKFILL_DAYS = "10"
   HA_STATS_BACKFILL_DAYS = "365"
   LASTFM_USER = "knyghty"
+  LISTENBRAINZ_USER = "wynn373"
   STATE_PATH = "/data/state.json"
   RUST_LOG = "info"
 
