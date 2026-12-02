@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use chrono::{TimeDelta, Utc};
 use serde_json::{Map, Value, json};
 
-use crate::app::{Failure, Report};
+use crate::app::{self, Failure, Report};
 use crate::testing::{self, ADMIN};
 use crate::tri;
 
@@ -209,6 +209,14 @@ async fn stale_data_is_escalated_without_failing_the_run() -> Result<()> {
             "run {run}: the second stale run starts the fixer"
         );
     }
+    Ok(())
+}
+
+/// A broken query server is reported on its first failure; other sources wait for a second.
+#[test]
+fn the_query_server_is_reported_at_once() -> Result<()> {
+    ensure!(app::issue_after("query_server") == 1, "query server");
+    ensure!(app::issue_after("apple_health") == 2, "other sources");
     Ok(())
 }
 

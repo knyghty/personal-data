@@ -21,7 +21,7 @@ use rusty_s3::{Bucket, Credentials, S3Action as _};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::{Instrument as _, info, info_span, warn};
 
 use crate::storage::File;
 use crate::tri;
@@ -148,6 +148,18 @@ impl Raw {
     /// # Errors
     /// An upload fails for good.
     pub(crate) async fn save(&self, files: &[File], message: &str) -> Result<Option<String>> {
+        // Inside a run this is a span of the job; a push from a device starts a transaction of its own.
+        let span = info_span!(
+            "save",
+            "sentry.op" = "collector.save",
+            "sentry.name" = "save",
+            files = files.len()
+        );
+        self.save_traced(files, message).instrument(span).await
+    }
+
+    /// `save` itself, inside its span.
+    async fn save_traced(&self, files: &[File], message: &str) -> Result<Option<String>> {
         let Some(first) = files.first() else {
             return Ok(None);
         };

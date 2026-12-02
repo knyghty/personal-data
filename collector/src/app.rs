@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
-use tracing::{error, info, warn};
+use tracing::{Instrument as _, error, info, info_span, warn};
 
 use crate::freshness::{self, Freshness};
 use crate::github::GitHub;
@@ -252,7 +252,14 @@ impl App {
 
     /// Run one source's daily job and, when it succeeds, remember `now` as its last run.
     async fn daily(&self, source: &dyn sources::Source, now: DateTime<Utc>) -> (String, Value) {
-        let result = source.daily(self).await;
+        let result = source
+            .daily(self)
+            .instrument(info_span!(
+                "daily",
+                "sentry.op" = "collector.daily",
+                "sentry.name" = source.name()
+            ))
+            .await;
         if result.is_ok() {
             let stored = self
                 .store
@@ -267,7 +274,7 @@ impl App {
         )
     }
 
-    /// Report a failure that has lasted `ISSUE_AFTER` runs to Sentry, as one issue per source and job, and start the
+    /// Report a failure that has lasted `issue_after` runs to Sentry, as one issue per source and job, and start the
     /// fixer. Later runs of the same streak add events to that issue but do not start the fixer again.
     async fn escalate(&self, failure: &Failure, count: u32) {
         let (source, job, message) = (&failure.source, &failure.job, &failure.error);
@@ -277,7 +284,7 @@ impl App {
             |scope| scope.set_fingerprint(Some(&["collector", source.as_str(), job.as_str()])),
             || sentry::capture_message(&event, sentry::Level::Error),
         );
-        if count == ISSUE_AFTER && self.routine.configured() {
+        if count == issue_after(source) && self.routine.configured() {
             let fired = self.routine.fire(&format!("{title}\n\n{message}")).await;
             if let Err(error) = fired {
                 error!("fire routine for {source} {job}: {error:#}");
@@ -286,7 +293,7 @@ impl App {
     }
 
     /// Count the consecutive failures of each job in the store, forget the jobs that succeeded, and return the failures
-    /// that have lasted `ISSUE_AFTER` runs, each with its count.
+    /// that have lasted `issue_after` runs, each with its count.
     fn persistent(&self, report: &Report) -> Vec<(Failure, u32)> {
         for (job, results) in report.jobs() {
             for (source, result) in results {
@@ -307,10 +314,11 @@ impl App {
                 if let Err(error) = self.store.set(&key, &count) {
                     error!("count failures of {key}: {error:#}");
                 }
-                if count < ISSUE_AFTER {
+                let after = issue_after(&failure.source);
+                if count < after {
                     warn!("{key} failed once, waiting for the next run before reporting it");
                 }
-                (count >= ISSUE_AFTER).then_some((failure, count))
+                (count >= after).then_some((failure, count))
             })
             .collect()
     }
@@ -421,21 +429,14 @@ impl App {
 
     /// Run the due jobs, count the failures and escalate the persistent ones.
     pub(crate) async fn run(&self, force_daily: bool) -> Report {
-        let check_in = self.cron.start(&self.http).await;
-        let report = {
-            let _running = self.raw.start_run();
-            let report = self.run_jobs(force_daily).await;
-            self.raw.flush().await;
-            report
-        };
-        let persistent = self.persistent(&report);
-        self.cron
-            .finish(&self.http, &check_in, persistent.is_empty())
-            .await;
-        for streak in &persistent {
-            self.escalate(&streak.0, streak.1).await;
-        }
-        report
+        // One Sentry transaction per run, with a span per job, for how long each source takes.
+        let span = info_span!(
+            "run",
+            "sentry.op" = "collector.run",
+            "sentry.name" = "run",
+            force_daily
+        );
+        self.run_steps(force_daily).instrument(span).await
     }
 
     /// Run every source's hourly job concurrently, then the daily jobs that are due.
@@ -443,7 +444,14 @@ impl App {
         let started = Instant::now();
         let all = sources::all();
         let hourly = join_all(all.iter().map(async move |source| {
-            let result = source.hourly(self).await;
+            let result = source
+                .hourly(self)
+                .instrument(info_span!(
+                    "hourly",
+                    "sentry.op" = "collector.hourly",
+                    "sentry.name" = source.name()
+                ))
+                .await;
             (
                 source.name().to_owned(),
                 outcome(source.name(), "hourly", result),
@@ -467,6 +475,32 @@ impl App {
             hourly: hourly.into_iter().collect(),
             seconds: started.elapsed().as_secs_f64(),
         }
+    }
+
+    /// The run itself, inside the run's span.
+    async fn run_steps(&self, force_daily: bool) -> Report {
+        let check_in = self.cron.start(&self.http).await;
+        let report = {
+            let _running = self.raw.start_run();
+            let report = self.run_jobs(force_daily).await;
+            self.raw
+                .flush()
+                .instrument(info_span!(
+                    "flush",
+                    "sentry.op" = "collector.ingest",
+                    "sentry.name" = "ingest call"
+                ))
+                .await;
+            report
+        };
+        let persistent = self.persistent(&report);
+        self.cron
+            .finish(&self.http, &check_in, persistent.is_empty())
+            .await;
+        for streak in &persistent {
+            self.escalate(&streak.0, streak.1).await;
+        }
+        report
     }
 
     /// Store `files` in the bucket and tell the query server. Returns the first file's key, or `None` when there is
@@ -795,6 +829,16 @@ impl Env {
 impl From<Vars> for Env {
     fn from(vars: Vars) -> Self {
         Self(vars.collect())
+    }
+}
+
+/// Consecutive failed runs of `source` before it is reported. A broken query server is reported at once: the user
+/// queries it through the connector, and it does not fix itself the way an upstream API does.
+pub(crate) fn issue_after(source: &str) -> u32 {
+    if source == "query_server" {
+        1
+    } else {
+        ISSUE_AFTER
     }
 }
 
