@@ -1239,6 +1239,18 @@ FROM r JOIN ah_receipt a ON a.id = r.receipt_id, unnest(r.products) AS t(p);
 -- One file per push from personal-data-mac on the Mac, at most every 15 minutes. A failed push is sent again with
 -- what came since, so every table dedupes. devices and streams are in a push only when they changed.
 
+-- build.py reads each push once, in batches, into staging.screen_time_push (one row per file, with the file name),
+-- so the tables below read that instead of parsing every push again on every build.
+-- incremental: raw/screen_time/push/**/*.json
+CREATE OR REPLACE TABLE staging.screen_time_push AS
+SELECT filename, sent_at, host, devices, mac_usage, focus, claude, media, browser, photos, photo_labels, podcasts, shell,
+       obsidian, flights
+FROM read_json($files,
+               columns = {sent_at: 'TIMESTAMPTZ', host: 'VARCHAR', devices: 'JSON[]', mac_usage: 'JSON[]', focus: 'JSON[]',
+                          claude: 'JSON[]', media: 'JSON[]', browser: 'JSON[]', photos: 'JSON[]', photo_labels: 'JSON[]',
+                          podcasts: 'JSON[]', shell: 'JSON[]', obsidian: 'JSON[]', flights: 'JSON[]'},
+               filename = true, maximum_object_size = 67108864);
+
 -- Biome has no names for most synced devices, so they are named here from what each one ran. The returned Watch's
 -- activity ends on 2026-09-25 at 14:49 and the current one's starts at 15:22.
 CREATE OR REPLACE TABLE screen_time_device AS
@@ -1251,8 +1263,7 @@ WITH named(device_uuid, name, platform) AS (VALUES
 ), pushed AS (
   SELECT d->>'device_uuid' AS device_uuid, arg_max(d->>'name', sent_at) AS name, arg_max(d->>'platform', sent_at) AS platform,
          min(sent_at) AS first_seen
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {sent_at: 'TIMESTAMPTZ', devices: 'JSON[]'},
-                 maximum_object_size = 67108864),
+  FROM staging.screen_time_push,
        unnest(devices) AS t(d)
   GROUP BY 1
 )
@@ -1266,13 +1277,12 @@ WITH mac AS (
   SELECT DISTINCT host AS device, 'macos' AS platform, u->>'bundle' AS bundle,
          (u->>'start')::TIMESTAMPTZ AS start_ts, (u->>'end')::TIMESTAMPTZ AS end_ts, 'knowledgec' AS source,
          false AS capped
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {host: 'VARCHAR', mac_usage: 'JSON[]'},
-                 maximum_object_size = 67108864),
+  FROM staging.screen_time_push,
        unnest(mac_usage) AS t(u)
 ), focus AS (
   SELECT DISTINCT f->>'device_uuid' AS device_uuid, f->>'bundle' AS bundle, (f->>'time')::TIMESTAMPTZ AS ts,
          (f->>'gained')::BOOLEAN AS gained
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {focus: 'JSON[]'}, maximum_object_size = 67108864),
+  FROM staging.screen_time_push,
        unnest(focus) AS t(f)
   WHERE f->>'device_uuid' <> 'local'
 ), edges AS (
@@ -1303,7 +1313,7 @@ WITH e AS (
          coalesce((c->>'sidechain')::BOOLEAN, false) AS sidechain,
          (c->>'input_tokens')::BIGINT AS input_tokens, (c->>'output_tokens')::BIGINT AS output_tokens,
          (c->>'cache_read_tokens')::BIGINT AS cache_read_tokens, (c->>'cache_creation_tokens')::BIGINT AS cache_creation_tokens
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {claude: 'JSON[]'}, maximum_object_size = 67108864),
+  FROM staging.screen_time_push,
        unnest(claude) AS t(c)
 ), m AS (
   SELECT *, message_id IS NOT NULL AND row_number() OVER (PARTITION BY message_id ORDER BY ts DESC, uuid) = 1 AS last_line
@@ -1327,7 +1337,7 @@ SELECT DISTINCT m->>'device_uuid' AS device_uuid, coalesce(nullif(d.name, ''), m
        nullif(m->'fields'->>'5', '') AS artist, nullif(m->'fields'->>'4', '') AS album,
        (m->'fields'->>'6')::DOUBLE AS duration_s, regexp_replace(m->'fields'->>'10', '^(kMRMediaRemoteNowPlayingInfoType|MRMediaRemoteMediaType)', '') AS media_type,
        nullif(m->'fields'->>'15', '') AS app, m->'fields'->'14'->>'3' AS output, m->'fields' AS fields
-FROM read_json('raw/screen_time/push/**/*.json', columns = {media: 'JSON[]'}, maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(media) AS t(m)
 LEFT JOIN screen_time_device AS d ON d.device_uuid = (m->>'device_uuid')
 WHERE (m->>'stream') = 'restricted/Media.NowPlaying';
@@ -1356,7 +1366,7 @@ GROUP BY device_uuid, play;
 CREATE OR REPLACE TABLE biome_event AS
 SELECT DISTINCT replace(r->>'stream', 'restricted/', '') AS stream, r->>'device_uuid' AS device_uuid,
        coalesce(nullif(d.name, ''), r->>'device_uuid') AS device, (r->>'time')::TIMESTAMPTZ AS ts, r->'fields' AS fields
-FROM read_json('raw/screen_time/push/**/*.json', columns = {media: 'JSON[]'}, maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(media) AS t(r)
 LEFT JOIN screen_time_device AS d ON d.device_uuid = (r->>'device_uuid')
 WHERE (r->>'stream') NOT ILIKE '%media%' AND (r->>'stream') NOT ILIKE '%nowplaying%';
@@ -1386,15 +1396,14 @@ SELECT DISTINCT ON (v->>'browser', v->>'profile', (v->>'visit_id')::BIGINT)
        v->>'title' AS title,
        (v->>'origin_or_source')::INT AS origin_or_source, (v->>'visit_type')::INT AS visit_type,
        (v->>'load_successful')::BOOLEAN AS load_successful, v->>'transition' AS transition
-FROM read_json('raw/screen_time/push/**/*.json', columns = {browser: 'JSON[]'}, maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(browser) AS t(v);
 
 -- Photos metadata from the Mac's Photos library, sent again when Photos changes an asset: the newest copy wins.
 -- Times are seconds since 2001; -180 means no location.
 CREATE OR REPLACE TABLE photo AS
 WITH p AS (
-  SELECT p, filename FROM read_json('raw/screen_time/push/**/*.json', columns = {photos: 'JSON[]'}, filename = true,
-                                    maximum_object_size = 67108864), unnest(photos) AS t(p)
+  SELECT p, filename FROM staging.screen_time_push, unnest(photos) AS t(p)
 )
 SELECT DISTINCT ON (p->>'uuid')
        p->>'uuid' AS uuid, to_timestamp(978307200 + (p->>'created')::DOUBLE) AS taken_at,
@@ -1415,8 +1424,7 @@ ORDER BY p->>'uuid', filename DESC;
 CREATE OR REPLACE TABLE photo_label AS
 WITH l AS (
   SELECT DISTINCT ON (l->>'uuid') l->>'uuid' AS uuid, l->'labels' AS labels
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {photo_labels: 'JSON[]'}, filename = true,
-                 maximum_object_size = 67108864), unnest(photo_labels) AS t(l)
+  FROM staging.screen_time_push, unnest(photo_labels) AS t(l)
   ORDER BY l->>'uuid', filename DESC
 ), u AS (
   SELECT uuid, unnest(from_json(labels, '["JSON"]')) AS x FROM l
@@ -1444,8 +1452,7 @@ FROM u;
 CREATE OR REPLACE TABLE photo_person AS
 WITH l AS (
   SELECT DISTINCT ON (l->>'uuid') l->>'uuid' AS uuid, l->'people' AS people
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {photo_labels: 'JSON[]'}, filename = true,
-                 maximum_object_size = 67108864), unnest(photo_labels) AS t(l)
+  FROM staging.screen_time_push, unnest(photo_labels) AS t(l)
   ORDER BY l->>'uuid', filename DESC
 ), u AS (
   SELECT uuid, unnest(from_json(people, '["JSON"]')) AS x FROM l
@@ -1455,8 +1462,7 @@ SELECT uuid, x->>0 AS person, x->>1 AS name FROM u;
 -- Apple Podcasts episodes with any activity, newest copy per episode. Times are seconds since 2001.
 CREATE OR REPLACE TABLE podcast_episode AS
 WITH e AS (
-  SELECT e, filename FROM read_json('raw/screen_time/push/**/*.json', columns = {podcasts: 'JSON[]'}, filename = true,
-                                    maximum_object_size = 67108864), unnest(podcasts) AS t(e)
+  SELECT e, filename FROM staging.screen_time_push, unnest(podcasts) AS t(e)
 )
 SELECT DISTINCT ON (e->>'uuid')
        e->>'uuid' AS uuid, e->>'podcast' AS podcast, e->>'podcast_author' AS podcast_author, e->>'title' AS title,
@@ -1477,8 +1483,7 @@ CREATE OR REPLACE TABLE shell_command AS
 SELECT DISTINCT ON (host, c->>'shell', (c->>'time')::TIMESTAMPTZ, c->>'command')
        (c->>'time')::TIMESTAMPTZ AS ts, host, c->>'shell' AS shell, c->>'command' AS command,
        (c->>'duration_s')::BIGINT AS duration_s
-FROM read_json('raw/screen_time/push/**/*.json', columns = {host: 'VARCHAR', shell: 'JSON[]'},
-               maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(shell) AS t(c);
 
 -- Obsidian notes: one row per version the Mac saw, metadata only, plus a row per deletion.
@@ -1489,8 +1494,7 @@ SELECT DISTINCT ON (n->>'path', n->>'modified', n->>'bytes', n->>'deleted')
        (n->>'bytes')::BIGINT AS bytes, (n->>'words')::INT AS words, (n->>'lines')::INT AS lines,
        from_json(n->'tags', '["VARCHAR"]') AS tags, from_json(n->'links', '["VARCHAR"]') AS links,
        coalesce((n->>'deleted')::BOOLEAN, false) AS deleted, sent_at::TIMESTAMPTZ AS sent_at
-FROM read_json('raw/screen_time/push/**/*.json', columns = {sent_at: 'VARCHAR', obsidian: 'JSON[]'},
-               maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(obsidian) AS t(n)
 ORDER BY n->>'path', n->>'modified', n->>'bytes', n->>'deleted', sent_at;
 
@@ -1665,7 +1669,7 @@ WHERE k <> ref;
 CREATE OR REPLACE TABLE flight_position AS
 WITH p AS (
   SELECT (f->>'polled_at')::TIMESTAMPTZ AS polled_at, unnest(from_json(f->'$.reply.ac', '["JSON"]')) AS a
-  FROM read_json('raw/screen_time/push/**/*.json', columns = {flights: 'JSON[]'}, maximum_object_size = 67108864),
+  FROM staging.screen_time_push,
        unnest(flights) AS t(f)
 )
 SELECT DISTINCT ON (a->>'hex', polled_at)
@@ -1678,7 +1682,7 @@ FROM p;
 
 CREATE OR REPLACE TABLE flight_poll AS
 SELECT DISTINCT (f->>'polled_at')::TIMESTAMPTZ AS ts, json_array_length(f->'$.reply.ac') AS aircraft
-FROM read_json('raw/screen_time/push/**/*.json', columns = {flights: 'JSON[]'}, maximum_object_size = 67108864),
+FROM staging.screen_time_push,
      unnest(flights) AS t(f);
 
 -- Earthquakes ---------------------------------------------------------------------
