@@ -81,23 +81,35 @@ mcp = MCPServer(
 )
 
 
-def connect() -> duckdb.DuckDBPyConnection:
-    """A database of its own for one query, with the file attached read-only.
+catalog_generation = 0  # bumped after every build, so the next query attaches the catalog again
+_shared: tuple[int, duckdb.DuckDBPyConnection] | None = None
+_shared_lock = threading.Lock()
 
-    Opening the file itself would share one database per file within the process: settings locked by one query
-    then fail the next, and the shared database keeps serving the file a rebuild has replaced. An in-memory
-    database per query avoids both; attaching reads only the file's catalogue.
+
+def connect() -> duckdb.DuckDBPyConnection:
+    """A cursor of its own for one query, on a database shared by all queries with the catalog attached read-only.
+
+    Attaching reads every table version in the catalog and took about 3 seconds, so it happens once per build rather
+    than once per query: after each build the next query attaches the catalog afresh, and queries still running keep
+    the database they started on. The configuration is locked once, at the attach, so queries cannot change it.
     """
+    global _shared
     # Relative paths such as raw/... are checked against allowed_directories from the working directory.
     if os.getcwd() != ROOT and os.path.isdir(ROOT):
         os.chdir(ROOT)
-    with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
-        return _connect()
+    with _shared_lock:
+        if _shared is None or _shared[0] != catalog_generation:
+            generation = catalog_generation
+            with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
+                _shared = (generation, _attach())
+        db = _shared[1]
+    cur = db.cursor()
+    cur.execute("USE personal")  # the default database is per cursor
+    return cur
 
 
-def _connect() -> duckdb.DuckDBPyConnection:
-    # ponytail: each query may use the full memory limit, so many heavy queries at once could exhaust the machine;
-    # share a limit between them if that happens.
+def _attach() -> duckdb.DuckDBPyConnection:
+    # All queries share one memory limit, so several heavy queries at once cannot exhaust the machine.
     con = duckdb.connect(
         ":memory:",
         config={
@@ -109,12 +121,12 @@ def _connect() -> duckdb.DuckDBPyConnection:
     try:
         if LAKE_DATA.startswith("s3://"):
             con.execute(sync.secret())
-        con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS personal (READ_ONLY); USE personal")
+        con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS personal (READ_ONLY)")
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
         # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
         con.execute("LOAD excel")
         con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}']")
-        con.execute("SET TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
+        con.execute("SET GLOBAL TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
     except BaseException:
         con.close()  # an attached catalog stays locked until its connection closes
         raise
@@ -124,7 +136,9 @@ def _connect() -> duckdb.DuckDBPyConnection:
 @mcp.tool()
 def tables() -> str:
     """List every table with its description and columns, and when the data was last built."""
-    with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="tables"), connect() as con:
+    with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="tables"), connect() as con, sentry_sdk.start_span(
+        op="db.query", name="list tables"
+    ):
         built = con.execute("SELECT max(built_at) FROM build_info").fetchall()[0][0]
         rows = con.execute(
             """
@@ -219,7 +233,7 @@ def fetch_sql() -> None:
 
 def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
     """Download `paths`, list the bucket when asked or once a day, then run build.py from ROOT."""
-    global build_started, last_exit
+    global build_started, last_exit, catalog_generation
     with build_lock, sentry_sdk.start_transaction(op="build", name="ingest and build") as txn:
         txn.set_data("paths", len(paths))
         with sentry_sdk.start_span(op="sync.download", name="download ingested files"):
@@ -251,13 +265,16 @@ def build_sync(paths: list[str], reconcile: bool = False) -> tuple[int, str]:
         build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build.py")
         build_started = time.time()
         try:
-            code = subprocess.run([sys.executable, build], cwd=ROOT, env=env, timeout=BUILD_TIMEOUT).returncode
+            # At a lower priority, so a query that woke the machine is not slowed down by the catch-up build.
+            command = ["nice", "-n", "10", sys.executable, build]
+            code = subprocess.run(command, cwd=ROOT, env=env, timeout=BUILD_TIMEOUT).returncode
         except subprocess.TimeoutExpired:
             # A stuck build would keep the machine running and the tables stale; the next ingest starts a new one.
             print(f"build: killed after {BUILD_TIMEOUT}s", file=sys.stderr, flush=True)
             code = -1
         finally:
             build_started = None
+            catalog_generation += 1  # a failed build may still have committed some tables
         last_exit = code
         txn.set_status("ok" if code == 0 else "internal_error")
         if code == 0:
