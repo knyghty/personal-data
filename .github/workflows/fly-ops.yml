@@ -1,0 +1,79 @@
+name: fly-ops
+
+# Fly commands for the fixer routine, which has no Fly token of its own. It starts a run with
+# `gh api -X POST repos/knyghty/personal-data/actions/workflows/fly-ops.yml/dispatches -f ref=main -f inputs[app]=... -f inputs[op]=...`
+# and reads the job log. The repo is public, so the job log is too: only commands whose output holds no data, and no
+# `fly logs`.
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Which app
+        type: choice
+        options: [collector, query-server]
+      op:
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status)."
+        type: choice
+        options: [status, start, restart, memory, vm, rollback]
+      arg:
+        description: Argument of memory, vm or rollback
+        required: false
+        default: ""
+
+concurrency:
+  # Shares the deploy workflows' groups, so an operation never races a deploy of the same app.
+  group: ${{ inputs.app }}-deploy
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: ${{ inputs.op }} ${{ inputs.app }} ${{ inputs.arg }}
+        env:
+          APP_NAME: ${{ inputs.app }}
+          OP: ${{ inputs.op }}
+          ARG: ${{ inputs.arg }}
+          COLLECTOR_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          QUERY_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
+        run: |
+          set -euo pipefail
+          if [ "$APP_NAME" = collector ]; then
+            app=glimmering-voice-610; export FLY_API_TOKEN="$COLLECTOR_TOKEN"
+          else
+            app=dawn-meadowbrook-804; export FLY_API_TOKEN="$QUERY_TOKEN"
+          fi
+          machines() { flyctl machine list -a "$app" --json | jq -r '.[].id'; }
+          case "$OP" in
+            status)
+              flyctl status -a "$app"
+              flyctl releases -a "$app" | head -n 12
+              ;;
+            start)
+              for id in $(machines); do flyctl machine start "$id" -a "$app" || true; done
+              flyctl status -a "$app"
+              ;;
+            restart)
+              for id in $(machines); do flyctl machine restart "$id" -a "$app"; done
+              flyctl status -a "$app"
+              ;;
+            memory)
+              [[ "$ARG" =~ ^[0-9]{3,5}$ ]] || { echo "arg must be MB, like 1024"; exit 1; }
+              flyctl scale memory "$ARG" -a "$app"
+              flyctl status -a "$app"
+              ;;
+            vm)
+              [[ "$ARG" =~ ^(shared-cpu|performance)-[0-9]+x$ ]] || { echo "arg must be a size, like shared-cpu-2x"; exit 1; }
+              flyctl scale vm "$ARG" -a "$app"
+              flyctl status -a "$app"
+              ;;
+            rollback)
+              [[ "$ARG" =~ ^[0-9]{1,5}$ ]] || { echo "arg must be a release number from status"; exit 1; }
+              image=$(flyctl releases -a "$app" --image --json | jq -r --argjson v "$ARG" '.[] | select(.Version == $v) | .ImageRef')
+              [ -n "$image" ] && [ "$image" != null ] || { echo "no image for release $ARG"; exit 1; }
+              for id in $(machines); do flyctl machine update "$id" -a "$app" --image "$image" --yes; done
+              flyctl status -a "$app"
+              ;;
+          esac

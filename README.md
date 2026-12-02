@@ -628,6 +628,16 @@ fly secrets set ROUTINE_FIRE_URL=https://api.anthropic.com/v1/claude_code/routin
 
 Without these two secrets the collector only reports to Sentry.
 
+Sentry alerts reach the same routine, so it also hears about what is not a collector job: a missed or failed `hourly-run` check-in, an error logged outside a job, the deploy's smoke check, or a metric alert. The collector's `/sentry/alert` endpoint takes the alert rule action of a Sentry internal integration, checks its signature and fires the routine with the alert's title, message and link. It skips issues titled `Collector: ...`, which the run has already handed over. To connect it:
+
+1. In Sentry, open Settings > Developer Settings > Custom Integrations > Create New Integration > Internal Integration. Name it `Claude fixer`, set the webhook URL to `https://glimmering-voice-610.fly.dev/sentry/alert`, turn on **Alert Rule Action**, give Issue & Event read access, and leave every webhook box unchecked. Save and copy the **Client Secret**.
+2. `fly secrets set -a glimmering-voice-610 SENTRY_CLIENT_SECRET=...`
+3. In the alert rule for new and regressed issues in `personal-data`, add the action **Send a notification via Claude fixer** next to the email.
+
+Without `SENTRY_CLIENT_SECRET` the endpoint answers 404.
+
+The routine has no Fly token. For a stopped, crashed or undersized machine or a bad release it starts the `fly-ops` workflow, which runs one of a fixed set of `fly` operations (status, start, restart, memory, vm size, rollback) on either app with the deploy tokens in the repo's `production` environment. The repo is public and so are its job logs, so the workflow never runs `fly logs`.
+
 ## Overlap between sources
 
 The raw files keep every copy, because the sources disagree in detail and timing. When you query, use the most direct source and drop the copies. Home Assistant holds the least detail, so it is always the copy to drop:

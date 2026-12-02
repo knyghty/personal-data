@@ -219,3 +219,39 @@ fn the_query_server_is_reported_at_once() -> Result<()> {
     ensure!(app::issue_after("apple_health") == 2, "other sources");
     Ok(())
 }
+
+/// A signed Sentry alert starts the fixer with the alert as the payload; an unsigned one is refused.
+#[tokio::test]
+async fn a_sentry_alert_starts_the_fixer() -> Result<()> {
+    let (gh, recorded) = testing::fake_github().await;
+    let app = testing::app(&gh);
+    let base = testing::serve(Arc::clone(&app).router()).await;
+    let body = tri!(serde_json::to_vec(&json!({"action": "triggered", "data": {
+        "triggered_rule": "Fix with Claude",
+        "event": {"title": "Cron failure: hourly-run", "web_url": "https://sentry.io/issues/1/"},
+    }})));
+    let http = reqwest::Client::new();
+    let post = |signature: String| {
+        http.post(format!("{base}/sentry/alert"))
+            .header("sentry-hook-resource", "event_alert")
+            .header("sentry-hook-signature", signature)
+            .body(body.clone())
+            .send()
+    };
+    let refused = tri!(post("00".into()).await);
+    ensure!(refused.status() == 401, "a bad signature is refused");
+    let accepted = tri!(post(tri!(testing::sign(testing::SENTRY, &body))).await);
+    ensure!(accepted.status() == 200, "a signed alert is accepted");
+    let _was_open = app.tasks.close();
+    app.tasks.wait().await;
+    let seen = testing::lock(&recorded);
+    ensure!(seen.fires.len() == 1, "the fixer starts once");
+    ensure!(
+        seen.fires
+            .first()
+            .is_some_and(|text| text.starts_with("Sentry alert: Cron failure: hourly-run")),
+        "the payload names the alert"
+    );
+    drop(seen);
+    Ok(())
+}
