@@ -576,7 +576,7 @@ Expected volume: about 5 MB a week for Albert Heijn, under 1 MB for each other s
 
 Drop a file in `~/Library/Mobile Documents/com~apple~CloudDocs/Personal data inbox` (iCloud Drive, Personal data inbox; the Mac helper creates the folder). On its next run the helper uploads every file that has not changed for a minute to `PUT /documents/<name>` with the screen time secret and moves it into the inbox's `Uploaded` folder; a failed upload stays for the next run. Files saved there on the iPhone arrive once iCloud has downloaded them to the Mac. PDF, CSV, JSON, TXT, XML, XLSX, PNG and JPEG are accepted, up to 64 MB. The collector stores each file as received at `raw/documents/file/YYYY/MM/DD/<time>-<slug of the name>.<ext>`.
 
-The query server lists them in `document` and extracts the text of every PDF page with pypdf into `document_page`, so questions about a return can be answered from its text. A scanned PDF without a text layer gives empty pages.
+The query server lists them in `document` and extracts the text of every PDF page with pypdf, and of every sheet of an XLSX with openpyxl, into `document_page`, so questions about a return can be answered from its text. A scanned PDF without a text layer gives empty pages.
 
 The figures asked about most are transcribed by hand from the PDF and checked by hand, as the blood tests are, saved as JSON and dropped in the same inbox:
 

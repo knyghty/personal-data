@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "sentry-sdk==2.77.0"]
+# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.1.1", "sentry-sdk==2.77.0"]
 # ///
 """Build the tables in DuckLake from raw/ with the statements in tables.sql.
 
@@ -31,6 +31,7 @@ from contextlib import closing
 
 import duckdb
 import sentry_sdk
+from openpyxl import load_workbook
 from pypdf import PdfReader
 
 import telemetry
@@ -114,10 +115,36 @@ def pdf_pages(path: str) -> list[str]:
         return []
 
 
+def xlsx_pages(path: str) -> list[str]:
+    """One page per sheet of the workbook at `path`, for tables.sql: the sheet's name on the first line, then its
+    non-empty rows with cells separated by tabs. Formulas give the value Excel last saved, not the formula. An
+    unreadable file has no pages."""
+    try:
+        book = load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:  # a damaged or encrypted file must not fail the build
+        print(f"xlsx_pages: {path}: {e}", file=sys.stderr)
+        return []
+    pages = []
+    with closing(book):
+        for sheet in book.worksheets:
+            lines = [sheet.title]
+            for row in sheet.iter_rows(values_only=True):
+                cells = ["" if v is None else str(v) for v in row]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if cells:
+                    lines.append("\t".join(cells))
+            pages.append("\n".join(lines))
+    return pages
+
+
 def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
     # DuckDB needs numpy to call a Python function from SQL.
-    con.create_function("pdf_pages", pdf_pages, [duckdb.sqltype("VARCHAR")], duckdb.list_type(duckdb.sqltype("VARCHAR")))
+    for function in (pdf_pages, xlsx_pages):
+        con.create_function(
+            function.__name__, function, [duckdb.sqltype("VARCHAR")], duckdb.list_type(duckdb.sqltype("VARCHAR"))
+        )
     # read_json can type a timestamp with an offset as one without; cast to TIMESTAMPTZ, that is then read as UTC.
     con.execute("SET TimeZone = 'UTC'")
     # The build reads each table's Parquet files from the bucket once; caching them only takes the memory it needs.
