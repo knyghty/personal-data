@@ -3,7 +3,7 @@ name: fly-ops
 # Fly commands for the fixer routine, which has no Fly token of its own. It starts a run with
 # `gh api -X POST repos/knyghty/personal-data/actions/workflows/fly-ops.yml/dispatches -f ref=main -f inputs[app]=... -f inputs[op]=...`
 # and reads the job log. The repo is public, so the job log is too: only commands whose output holds no data, and no
-# `fly logs`.
+# `fly logs`, and nothing that prints the account's email address, such as the plain `fly releases`.
 on:
   workflow_dispatch:
     inputs:
@@ -45,11 +45,14 @@ jobs:
           else
             app=dawn-meadowbrook-804; export FLY_API_TOKEN="$QUERY_TOKEN"
           fi
-          machines() { flyctl machine list -a "$app" --json | jq -r '.[].id'; }
+          # Only the app's own machines, not scheduled ones such as the collector's hourly trigger.
+          machines() { flyctl machine list -a "$app" --json | jq -r '.[] | select(.config.metadata.fly_process_group == "app") | .id'; }
+          # Releases without the user column, which holds the account's email address.
+          releases() { flyctl releases -a "$app" --image --json | jq -r '.[:10][] | "v\(.Version) \(.Status) \(.CreatedAt) \(.ImageRef)"'; }
           case "$OP" in
             status)
               flyctl status -a "$app"
-              flyctl releases -a "$app" | head -n 12
+              releases
               ;;
             start)
               for id in $(machines); do flyctl machine start "$id" -a "$app" || true; done
