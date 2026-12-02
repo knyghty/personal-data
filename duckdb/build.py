@@ -152,6 +152,9 @@ def connect() -> duckdb.DuckDBPyConnection:
     con.execute("SET TimeZone = 'UTC'")
     # The build reads each table's Parquet files from the bucket once; caching them only takes the memory it needs.
     con.execute("SET enable_external_file_cache = false")
+    # CREATE TABLE AS keeps every row in its input order unless told otherwise, which holds far more in memory on the
+    # big tables (ha_history, dns_query). Tables that need an order say ORDER BY, which still holds.
+    con.execute("SET preserve_insertion_order = false")
     # Home, for km_from_home in tables.sql, from the environment so it stays out of the code.
     # Without them, distances from home are NULL.
     for name in ("HOME_LAT", "HOME_LON"):
@@ -311,9 +314,14 @@ def build() -> int:
         # One span per table statement; comments, macros and variables are too quick to be worth one.
         span = sentry_sdk.start_span(op="build.table", name=name) if create_m and name else None
         was_rebuilt, was_failed = name in rebuilt, len(failed)
+        ordered = False
         try:
             # Macros live in this session only, so they never add a snapshot to the catalog.
             text = stmt.replace("CREATE OR REPLACE MACRO", "CREATE OR REPLACE TEMP MACRO")
+            # row_number() OVER () numbers rows in the order the files hold them (macrofactor), which needs the order kept.
+            ordered = "row_number() OVER ()" in stmt
+            if ordered:
+                con.execute("SET preserve_insertion_order = true")
             if (m := MARKER.search(stmt)) and name:
                 if incremental(con, text, m.group(1).split()):
                     rebuilt.add(name)
@@ -353,11 +361,15 @@ def build() -> int:
             if "No files found" not in str(e) and "does not exist" not in str(e):
                 failed.append(line)
             print(line, file=sys.stderr)
+        if ordered:
+            con.execute("SET preserve_insertion_order = false")
         if create_m and name:
             tables.append(name)
         if span:
             span.set_data("rebuilt", name in rebuilt and not was_rebuilt)
             span.set_data("incremental", bool(MARKER.search(stmt)))
+            # The process's peak so far: the table where it jumps is the one that needs the memory.
+            span.set_data("peak_mb", telemetry.peak_mb())
             if len(failed) > was_failed:
                 span.set_status("internal_error")
             span.finish()
