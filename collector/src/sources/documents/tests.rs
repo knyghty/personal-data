@@ -66,3 +66,38 @@ async fn stores_an_upload_with_the_secret() -> Result<()> {
     );
     Ok(())
 }
+
+/// `MacroFactor` exports go to `raw/macrofactor/`, sorted by their content; other CSVs stay documents.
+#[tokio::test]
+async fn routes_macrofactor_exports() -> Result<()> {
+    let (github, _recorded) = testing::fake_github().await;
+    let app = testing::app(&github);
+    let base = testing::serve(Documents.router().with_state(app)).await;
+    let cases = [
+        (
+            "MacroFactor-20261202194907.csv",
+            "\u{feff}\"Date\",\"Time\",\"Food Name\"\n1",
+            "raw/macrofactor/food-log/",
+        ),
+        (
+            "MacroFactor-20261202194910.csv",
+            "\"Date\",\"Workout\",\"Exercise\"\n1",
+            "raw/macrofactor/workout-log/",
+        ),
+        (
+            "MacroFactor-20261202194940.xlsx",
+            "PK",
+            "raw/macrofactor/workbook/",
+        ),
+        ("MacroFactor-notes.csv", "a,b\n1,2", "raw/documents/file/"),
+        ("budget.csv", "Food Name\n1", "raw/documents/file/"),
+    ];
+    for (name, body, prefix) in cases {
+        let response = tri!(upload(&base, name, Some(SCREEN), body).await);
+        ensure!(response.status() == 200, "{name} accepted");
+        let reply: Value = tri!(response.json().await);
+        let path = tri!(reply.get("path").and_then(Value::as_str).context("path"));
+        ensure!(path.starts_with(prefix), "{name}: {path}");
+    }
+    Ok(())
+}

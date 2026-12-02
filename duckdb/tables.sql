@@ -1785,6 +1785,12 @@ FROM s;
 -- metric with its unit in brackets; an empty sheet reads its date as a number, hence the cast through text.
 SET VARIABLE mf_workbook = (SELECT max(file) FROM glob('raw/macrofactor/workbook/**/*.xlsx'));
 
+-- Text dates follow the phone's region: exports up to October 2026 wrote 5/30/2026, later ones 30/05/2026. A program
+-- update's date with a first part above 12 settles it; the weekly updates make one certain within two weeks.
+SET VARIABLE mf_date_format = (
+  SELECT CASE WHEN max(split_part("Program Update Date", '/', 1)::INT) > 12 THEN '%d/%m/%Y' ELSE '%m/%d/%Y' END
+  FROM read_xlsx(getvariable('mf_workbook'), sheet = 'Nutrition Program Settings', all_varchar = true));
+
 CREATE OR REPLACE MACRO mf_sheet(s) AS TABLE
 SELECT s AS sheet, "Date"::VARCHAR::DATE AS day, regexp_replace(name, ' \([^)]+\)$', '') AS metric,
        nullif(regexp_extract(name, '\(([^)]+)\)$', 1), '') AS unit, value::DOUBLE AS value
@@ -1802,15 +1808,15 @@ UNION ALL FROM mf_sheet('Exercises - Best Set Reps') UNION ALL FROM mf_sheet('Ex
 
 -- Calorie and macro targets per weekday, one set per program update.
 CREATE OR REPLACE TABLE macrofactor_program AS
-SELECT strptime("Program Update Date", '%m/%d/%Y')::DATE AS updated, "Program Weekday" AS weekday,
+SELECT strptime("Program Update Date", getvariable('mf_date_format'))::DATE AS updated, "Program Weekday" AS weekday,
        "Calories (kcal)" AS kcal, "Fat (g)" AS fat_g, "Protein (g)" AS protein_g, "Carbs (g)" AS carbs_g,
        "Expenditure (kcal)" AS expenditure_kcal, "Daily Average (kcal)" AS daily_average_kcal, "Weight (kg)" AS weight_kg,
        "Expenditure Calculation Mode" AS expenditure_mode
 FROM read_xlsx(getvariable('mf_workbook'), sheet = 'Nutrition Program Settings');
 
 CREATE OR REPLACE TABLE macrofactor_weight_goal AS
-SELECT "Goal" AS goal, "Status" AS status, strptime("Start Date", '%m/%d/%Y')::DATE AS start,
-       strptime("End Date", '%m/%d/%Y')::DATE AS "end", "Goal Weight (kg)" AS goal_kg, "Goal Rate per Week (%)" AS rate_pct_per_week,
+SELECT "Goal" AS goal, "Status" AS status, strptime("Start Date", getvariable('mf_date_format'))::DATE AS start,
+       strptime("End Date", getvariable('mf_date_format'))::DATE AS "end", "Goal Weight (kg)" AS goal_kg, "Goal Rate per Week (%)" AS rate_pct_per_week,
        "Starting Scale Weight (kg)" AS start_kg, "Ending Scale Weight (kg)" AS end_kg
 FROM read_xlsx(getvariable('mf_workbook'), sheet = 'Weight Goals');
 
@@ -2770,7 +2776,7 @@ COMMENT ON TABLE macrofactor_food IS 'Food the owner logged in MacroFactor, from
 COMMENT ON TABLE macrofactor_set IS 'Strength training sets the owner logged in MacroFactor, in order per day (set_no): exercise, set type, kg, reps and rir (reps in reserve). The export has the day, not the time.';
 COMMENT ON TABLE macrofactor_daily IS 'Daily values from MacroFactor''s full export, one row per day, sheet and metric: intake totals (Calories & Macros, Micronutrients), Scale Weight, Weight Trend (MacroFactor''s smoothed weight), Expenditure (estimated kcal burned), Steps, Body Metrics, and training stats per muscle group and exercise. unit is null when the sheet gives none.';
 COMMENT ON TABLE macrofactor_program IS 'MacroFactor''s calorie and macro targets per weekday, one set per program update (updated), with the expenditure and weight it was based on.';
-COMMENT ON TABLE macrofactor_weight_goal IS 'The owner''sweight goals in MacroFactor: loss, gain or maintenance phases with start and end dates, goal weight and weekly rate.';
+COMMENT ON TABLE macrofactor_weight_goal IS 'The owner''s weight goals in MacroFactor: loss, gain or maintenance phases with start and end dates, goal weight and weekly rate.';
 COMMENT ON TABLE twitch_channel IS 'Twitch channels the owner visited in a browser, as the Helix API described them when first seen.';
 COMMENT ON TABLE twitch_video IS 'Twitch past broadcasts (VODs) the owner opened in a browser, with title and length; Twitch deletes VODs after weeks, so old ones are missing.';
 COMMENT ON TABLE twitch_watch IS 'Twitch watch history from browser visits (Twitch has no watch history API): live is true for a channel page (watching live), false for a past broadcast. A visit means the page was opened, not how long it was watched; for that see media_play, where Firefox playback shows up.';
