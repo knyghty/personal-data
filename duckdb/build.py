@@ -40,6 +40,9 @@ from sync import secret
 SQL =os.environ.get("TABLES_SQL", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.sql"))
 CATALOG = os.environ.get("LAKE_CATALOG", "lake.sqlite")
 DATA = os.environ.get("LAKE_DATA", "lake/")
+# What each table was last built from, in a plain SQLite file beside the catalog: kept in the lake, every record was
+# two more snapshots, and each snapshot makes the next catalog read slower.
+STATE = os.environ.get("BUILD_STATE", os.path.join(os.path.dirname(os.path.abspath(CATALOG)), "build_state.sqlite"))
 BATCH_BYTES = 64 << 20
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
 PARTITION = re.compile(r"^-- partition: (.+)$", re.M)
@@ -178,6 +181,28 @@ def connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
+class State:
+    """The build records: `tbl -> (digest, inputs)`, written at once, outside the lake."""
+
+    def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
+        self.db = sqlite3.connect(STATE, timeout=60, isolation_level=None)
+        self.db.execute("CREATE TABLE IF NOT EXISTS built (tbl TEXT PRIMARY KEY, digest TEXT, inputs TEXT)")
+        if not self.db.execute("SELECT count(*) FROM built").fetchone()[0]:
+            # First run: take over the records the lake kept.
+            rows = con.execute("SELECT tbl, digest, inputs FROM staging._built").fetchall()
+            self.db.executemany("INSERT OR REPLACE INTO built VALUES (?, ?, ?)", rows)
+
+    def all(self) -> dict[str, tuple[str, str]]:
+        return {r[0]: (r[1], r[2]) for r in self.db.execute("SELECT tbl, digest, inputs FROM built")}
+
+    def get(self, tbl: str) -> tuple[str, str] | None:
+        row = self.db.execute("SELECT digest, inputs FROM built WHERE tbl = ?", [tbl]).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def set(self, tbl: str, digest: str, inputs: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO built VALUES (?, ?, ?)", [tbl, digest, inputs])
+
+
 def existing(con: duckdb.DuckDBPyConnection) -> set[str]:
     """Every table in the lake, by name and by schema.name."""
     rows = con.execute(
@@ -265,7 +290,8 @@ def main() -> int:
 def build() -> int:
     with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
         con = connect()
-    built = {r[0]: (r[1], r[2]) for r in con.execute("SELECT tbl, digest, inputs FROM staging._built").fetchall()}
+    state = State(con)
+    built = state.all()
     # Asking the catalog whether a table exists after a commit reloads the whole catalog, about 25 seconds each time:
     # read the tables once and keep the set up to date instead.
     present = existing(con)
@@ -301,15 +327,13 @@ def build() -> int:
                 if static or built.get(record) != (key, seen) or rebuilt & set(deps) or name not in present:
                     create(con, text, name, create_m.group(2))
                     present.add(name)
-                    con.execute("DELETE FROM staging._built WHERE tbl = ?", [record])
-                    con.execute("INSERT INTO staging._built VALUES (?, ?, ?)", [record, key, seen])
+                    state.set(record, key, seen)
                     rebuilt.add(name)
             elif comment_m and name:
                 key = digest(stmt)
                 if name in rebuilt or built.get("comment:" + name, (None,))[0] != key:
                     con.execute(text)
-                    con.execute("DELETE FROM staging._built WHERE tbl = ?", ["comment:" + name])
-                    con.execute("INSERT INTO staging._built VALUES (?, ?, '')", ["comment:" + name, key])
+                    state.set("comment:" + name, key, "")
             else:
                 if v := VARIABLE.search(stmt) or MACRO.search(stmt):
                     names[v.group(1)] = globs(stmt, names)
@@ -344,29 +368,29 @@ def build() -> int:
             f.write("".join(line + "\n" for line in failed))
         os.replace(path + ".tmp", path)
     with sentry_sdk.start_span(op="build.compact", name="compact"):
-        compact(con)
+        compact(con, state)
     con.close()
     return 1 if failed else 0
 
 
-def compact(con: duckdb.DuckDBPyConnection) -> None:
-    """Once a day, merge small files, expire snapshots older than an hour and delete the files nothing lists.
+def compact(con: duckdb.DuckDBPyConnection, state: State) -> None:
+    """After every build, expire snapshots older than an hour; once a day, also merge small files and delete the
+    files nothing lists.
 
-    Every rebuilt table and every incremental batch adds a snapshot, a table version and files. Each table version
-    keeps its own SQLite table in the catalog, and every connection reads them all on ATTACH: a week of them made
-    ATTACH take 30 seconds, an expiry take 90 minutes, and the old files fill the volume.
+    Every rebuilt table and every incremental batch adds a snapshot, a table version and files, and reading the
+    catalog after a commit or on ATTACH gets slower with each one: a day's 20,000 snapshots made a rebuilt table
+    cost about 25 seconds of catalog reads, and a week of them made ATTACH take 30 seconds and an expiry 90 minutes.
+    An hour's worth expires in seconds.
     """
-    last = con.execute("SELECT max(inputs) FROM staging._built WHERE tbl = 'compacted'").fetchall()[0][0]
-    if last and time.time() - float(last) < 86400:
-        return
     started = time.monotonic()
-    con.execute("CALL ducklake_merge_adjacent_files('lake')")
     con.execute("CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 1 HOUR)")
     con.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
-    # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
-    con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
-    con.execute("DELETE FROM staging._built WHERE tbl = 'compacted'")
-    con.execute("INSERT INTO staging._built VALUES ('compacted', '', ?)", [str(time.time())])
+    last = state.get("compacted")
+    if not last or time.time() - float(last[1]) >= 86400:
+        con.execute("CALL ducklake_merge_adjacent_files('lake')")
+        # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
+        con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
+        state.set("compacted", "", str(time.time()))
     print(f"compacted in {time.monotonic() - started:.0f}s", file=sys.stderr)
 
 
