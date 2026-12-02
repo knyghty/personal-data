@@ -428,7 +428,13 @@ app = Starlette(
 
 if __name__ == "__main__":
     config = uvicorn.Config(
-        Activity(app), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), log_level="warning"
+        Activity(app),
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8080")),
+        log_level="warning",
+        # After the idle exit the listener is closed but the machine still counts as started, so the proxy neither
+        # reaches it nor starts it: waiting out open connections left /mcp refused for 90 seconds.
+        timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(config)
     server.run()

@@ -28,6 +28,7 @@ kill_timeout = "300s"
   source = "data"
   destination = "/data"
 
+# Memory peaked at 302 MB over a week, usually 160 MB.
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "1gb"
+  memory = "512mb"

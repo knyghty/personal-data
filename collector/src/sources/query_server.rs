@@ -22,7 +22,7 @@ mod tests;
 const STALE_AFTER: Duration = Duration::hours(3);
 /// Fail when one build runs this long; the server kills it after an hour.
 const BUILD_LIMIT: Duration = Duration::minutes(30);
-/// Fail when the machine has run this long without stopping. Idle, it stops after five minutes, and a build is
+/// Fail when the machine has run this long without stopping. Idle, it stops after three minutes, and a build is
 /// killed after an hour, so hours of uptime mean something keeps it awake and costs money.
 const UP_LIMIT: Duration = Duration::hours(3);
 /// How long the server may take to answer, a cold start included.
