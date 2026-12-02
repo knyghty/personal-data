@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 
 use crate::freshness::{self, Freshness};
 use crate::github::GitHub;
-use crate::monitor::{Cron, Routine};
+use crate::monitor::{self, Cron, Routine};
 use crate::raw::Raw;
 use crate::sources::{self, DegiroLogin};
 use crate::storage::File;
@@ -180,6 +180,9 @@ pub(crate) struct Config {
     pub rws_url: String,
     /// Bearer token the Mac sends with Screen Time exports.
     pub screen_time_secret: Option<String>,
+    /// Client secret of the Sentry internal integration that posts alerts to `/sentry/alert`. `None` turns the route
+    /// off.
+    pub sentry_client_secret: Option<String>,
     /// Steam Web API key.
     pub steam_api_key: Option<String>,
     /// Origin of the Steam Web API.
@@ -316,6 +319,15 @@ impl App {
     pub(crate) fn router(self: Arc<Self>) -> Router {
         let mut router = Router::new()
             .route("/health", get(async || "ok"))
+            .route(
+                // Sentry alerts, from an internal integration's alert rule action: start the fixer routine.
+                "/sentry/alert",
+                post(
+                    async |State(app): State<Arc<Self>>, headers: HeaderMap, body: Bytes| {
+                        app.sentry_alert(&headers, &body)
+                    },
+                ),
+            )
             .route(
                 "/admin/run",
                 post(
@@ -469,6 +481,38 @@ impl App {
         }
         Ok(saved)
     }
+
+    /// Check a Sentry alert's signature and start the fixer routine in the background, as Sentry waits about a second
+    /// for the answer. Answers 404 without the integration's client secret.
+    fn sentry_alert(self: Arc<Self>, headers: &HeaderMap, body: &Bytes) -> StatusCode {
+        let Some(secret) = self.cfg.sentry_client_secret.as_deref() else {
+            return StatusCode::NOT_FOUND;
+        };
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+        };
+        if !monitor::signed(secret, body, header("sentry-hook-signature")) {
+            warn!("sentry alert with a bad signature, ignored");
+            return StatusCode::UNAUTHORIZED;
+        }
+        let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let resource = header("sentry-hook-resource");
+        let Some(text) = monitor::alert_text(resource, &parsed) else {
+            info!("sentry {resource} webhook needs no fixer");
+            return StatusCode::OK;
+        };
+        let tracker = self.tasks.clone();
+        drop(tracker.spawn(async move {
+            if let Err(error) = self.routine.fire(&text).await {
+                // A warning, not an error: an error would open a Sentry issue, whose alert would come back here.
+                warn!("fire routine for a sentry alert: {error:#}");
+            }
+        }));
+        StatusCode::OK
+    }
 }
 
 impl Report {
@@ -585,6 +629,7 @@ impl Env {
             }),
             rws_url: "https://ddapi20-waterwebservices.rijkswaterstaat.nl".into(),
             screen_time_secret: self.get("SCREEN_TIME_SECRET"),
+            sentry_client_secret: self.get("SENTRY_CLIENT_SECRET"),
             steam_api_key: self.get("STEAM_API_KEY"),
             steam_api_url: self.url("STEAM_API_URL", "https://api.steampowered.com"),
             steam_id: self.get("STEAM_ID"),

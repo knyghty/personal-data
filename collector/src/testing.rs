@@ -1,6 +1,7 @@
 //! Test doubles: a fake GitHub API and an `App` wired to it.
 
 use alloc::sync::Arc;
+use core::fmt::Write as _;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::collections::HashMap;
@@ -8,6 +9,7 @@ use std::env::temp_dir;
 use std::io::{self, Read as _};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use anyhow::Result;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -16,8 +18,10 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use flate2::read::GzDecoder;
+use hmac::{Hmac, Mac as _};
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::task::TaskTracker;
@@ -37,6 +41,8 @@ pub(crate) const ADMIN: &str = "admin-secret";
 pub(crate) const APPLE: &str = "apple-secret";
 /// The Screen Time secret of the test `App`.
 pub(crate) const SCREEN: &str = "screen-secret";
+/// The Sentry integration client secret of the test `App`.
+pub(crate) const SENTRY: &str = "sentry-secret";
 /// The network push secret of the test `App`.
 pub(crate) const NETWORK: &str = "network-secret";
 
@@ -174,6 +180,7 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         query_status_url: None,
         rws_url: String::new(),
         screen_time_secret: Some(SCREEN.into()),
+        sentry_client_secret: Some(SENTRY.into()),
         steam_api_key: None,
         steam_api_url: "http://localhost".into(),
         steam_id: None,
@@ -346,4 +353,18 @@ fn text(body: &Value, pointer: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned()
+}
+
+/// The hex HMAC-SHA256 of `body` under `secret`, as Sentry signs a webhook.
+pub(crate) fn sign(secret: &str, body: &[u8]) -> Result<String> {
+    let mut mac = tri!(Hmac::<Sha256>::new_from_slice(secret.as_bytes()));
+    mac.update(body);
+    Ok(mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ok = write!(hex, "{byte:02x}");
+            hex
+        }))
 }
