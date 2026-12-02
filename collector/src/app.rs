@@ -264,7 +264,7 @@ impl App {
         )
     }
 
-    /// Report a failure that has lasted `ISSUE_AFTER` runs to Sentry, as one issue per source and job, and start the
+    /// Report a failure that has lasted `issue_after` runs to Sentry, as one issue per source and job, and start the
     /// fixer. Later runs of the same streak add events to that issue but do not start the fixer again.
     async fn escalate(&self, failure: &Failure, count: u32) {
         let (source, job, message) = (&failure.source, &failure.job, &failure.error);
@@ -274,7 +274,7 @@ impl App {
             |scope| scope.set_fingerprint(Some(&["collector", source.as_str(), job.as_str()])),
             || sentry::capture_message(&event, sentry::Level::Error),
         );
-        if count == ISSUE_AFTER && self.routine.configured() {
+        if count == issue_after(source) && self.routine.configured() {
             let fired = self.routine.fire(&format!("{title}\n\n{message}")).await;
             if let Err(error) = fired {
                 error!("fire routine for {source} {job}: {error:#}");
@@ -283,7 +283,7 @@ impl App {
     }
 
     /// Count the consecutive failures of each job in the store, forget the jobs that succeeded, and return the failures
-    /// that have lasted `ISSUE_AFTER` runs, each with its count.
+    /// that have lasted `issue_after` runs, each with its count.
     fn persistent(&self, report: &Report) -> Vec<(Failure, u32)> {
         for (job, results) in report.jobs() {
             for (source, result) in results {
@@ -304,10 +304,11 @@ impl App {
                 if let Err(error) = self.store.set(&key, &count) {
                     error!("count failures of {key}: {error:#}");
                 }
-                if count < ISSUE_AFTER {
+                let after = issue_after(&failure.source);
+                if count < after {
                     warn!("{key} failed once, waiting for the next run before reporting it");
                 }
-                (count >= ISSUE_AFTER).then_some((failure, count))
+                (count >= after).then_some((failure, count))
             })
             .collect()
     }
@@ -750,6 +751,16 @@ impl Env {
 impl From<Vars> for Env {
     fn from(vars: Vars) -> Self {
         Self(vars.collect())
+    }
+}
+
+/// Consecutive failed runs of `source` before it is reported. A broken query server is reported at once: the user
+/// queries it through the connector, and it does not fix itself the way an upstream API does.
+pub(crate) fn issue_after(source: &str) -> u32 {
+    if source == "query_server" {
+        1
+    } else {
+        ISSUE_AFTER
     }
 }
 

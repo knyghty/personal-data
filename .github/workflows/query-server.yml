@@ -46,9 +46,52 @@ jobs:
           sparse-checkout: duckdb
           filter: blob:none
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Remember the running image
+        id: previous
+        run: echo "image=$(flyctl machine list --json | jq -r '.[0].config.image')" >> "$GITHUB_OUTPUT"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
       - run: flyctl deploy --remote-only --ha=false
         env:
           # A deploy token for dawn-meadowbrook-804 only: FLY_API_TOKEN is scoped to the collector's app.
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
       - name: Health check
         run: curl -fsS --retry 10 --retry-all-errors --retry-delay 5 https://dawn-meadowbrook-804.fly.dev/health
+      # The connector as Claude uses it: an MCP session that calls `tables` and `query`, run on the machine so the
+      # token stays there. /health only says the process is up.
+      - name: Connector check
+        id: connector
+        run: |
+          for attempt in 1 2 3; do
+            curl -fsS --retry 5 --retry-all-errors https://dawn-meadowbrook-804.fly.dev/health >/dev/null
+            flyctl ssh console -C "python /app/smoke.py" && exit 0
+            echo "attempt $attempt failed"; sleep 20
+          done
+          exit 1
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
+      - name: Roll back a deploy that broke the connector
+        if: failure() && steps.connector.outcome == 'failure' && steps.previous.outputs.image != ''
+        run: |
+          echo "::error::The connector did not answer after the deploy; rolling back to ${{ steps.previous.outputs.image }}"
+          flyctl deploy --image "${{ steps.previous.outputs.image }}" --ha=false
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 5 https://dawn-meadowbrook-804.fly.dev/health
+          flyctl ssh console -C "python /app/smoke.py" || echo "::error::The connector is still broken after the rollback"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
+      # The collector's query_server job reports a broken server to Sentry on its first failure, and Sentry emails
+      # the user, so a broken connector is reported even when nobody watches this run.
+      - name: Report to Sentry through the collector
+        if: always() && steps.previous.outcome == 'success'
+        env:
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+        run: |
+          for attempt in $(seq 1 10); do
+            code=$(curl -sS -o run.json -w '%{http_code}' --max-time 1800 -X POST \
+              -H "Authorization: Bearer $ADMIN_SECRET" https://glimmering-voice-610.fly.dev/admin/run)
+            if [ "$code" != "409" ]; then break; fi
+            echo "a run is in progress, waiting"; sleep 30
+          done
+          result=$(jq -r '.hourly.query_server // "missing"' run.json)
+          echo "collector run $code, query_server: $result"
+          test "$result" = "ok"
