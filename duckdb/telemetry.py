@@ -6,6 +6,7 @@ requests that call no tool (pings, tools/list) are dropped: clients send them al
 
 import json
 import os
+import resource
 import time
 
 import sentry_sdk
@@ -58,3 +59,8 @@ def process_start() -> float:
     with open("/proc/self/stat") as f:
         ticks = int(f.read().rsplit(")", 1)[1].split()[19])
     return boot_time() + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def peak_mb() -> int:
+    """The most memory this process has held so far, in MB (ru_maxrss is KB on Linux)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10
