@@ -2,6 +2,7 @@
 
 use alloc::sync::Arc;
 use core::net::SocketAddr;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::collections::HashMap;
 use std::env::temp_dir;
 use std::io::{self, Read as _};
@@ -260,6 +261,9 @@ fn fake_raw(api: &str, http: reqwest::Client) -> Raw {
         credentials: Credentials::new("key", "secret"),
         http,
         ingest_url: Some(format!("{api}/ingest")),
+        defer_ingest: AtomicBool::new(false),
+        pending: AsyncMutex::default(),
+        runs: AtomicUsize::new(0),
     }
 }
 
