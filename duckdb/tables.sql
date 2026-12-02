@@ -2496,8 +2496,8 @@ LEFT JOIN usual u USING (label)
 QUALIFY row_number() OVER (PARTITION BY o.source, o.id ORDER BY w.label) = 1;
 
 -- Documents -----------------------------------------------------------------------
--- Files dropped in the Mac's inbox folder, as received, and the text of every PDF page, extracted at build time by
--- build.py's pdf_pages().
+-- Files dropped in the Mac's inbox folder, as received, and the text of every PDF page and every spreadsheet sheet,
+-- extracted at build time by build.py's pdf_pages() and xlsx_pages().
 CREATE OR REPLACE TABLE document AS
 SELECT file AS path, regexp_extract(file, '\d{8}T\d{6}\.\d{3}Z-(.+)\.\w+$', 1) AS name,
        lower(regexp_extract(file, '\.(\w+)$', 1)) AS type,
@@ -2506,7 +2506,8 @@ FROM glob('raw/documents/file/**/*');
 
 CREATE OR REPLACE TABLE document_page AS
 SELECT path, name, uploaded_at, unnest(generate_series(1, len(pages))) AS page, unnest(pages) AS text
-FROM (SELECT path, name, uploaded_at, pdf_pages(path) AS pages FROM document WHERE type = 'pdf')
+FROM (SELECT path, name, uploaded_at, CASE type WHEN 'pdf' THEN pdf_pages(path) ELSE xlsx_pages(path) END AS pages
+      FROM document WHERE type IN ('pdf', 'xlsx'))
 WHERE len(pages) > 0;
 
 -- Tax returns ---------------------------------------------------------------------
@@ -2628,8 +2629,8 @@ ORDER BY e.month;
 -- Descriptions --------------------------------------------------------------------
 -- The MCP server's `tables` tool shows these, so they are the documentation Claude sees.
 
-COMMENT ON TABLE document IS 'Files the owner dropped in the inbox folder on his Mac (iCloud Drive, Personal data inbox): tax returns and assessments, mortgage statements, contracts and other papers, one row per file as received. name is the file name as a slug, type the extension, path the file under raw/ (read a CSV or JSON one with read_csv or read_json on it). The text of PDFs is in document_page.';
-COMMENT ON TABLE document_page IS 'The text of every page of every PDF in document, extracted with pypdf: one row per page, page counted from 1. Search with ilike or regexp_matches on text, then read the matching pages whole. Most are Dutch (Belastingdienst, ING). Layout is lost: tables come out as lines of label and amount. A scanned PDF without a text layer has empty pages.';
+COMMENT ON TABLE document IS 'Files the owner dropped in the inbox folder on his Mac (iCloud Drive, Personal data inbox): tax returns and assessments, mortgage statements, contracts and other papers, one row per file as received. name is the file name as a slug, type the extension, path the file under raw/ (read a CSV or JSON one with read_csv or read_json on it, an XLSX one with read_xlsx(path, sheet = ...)). The text of PDFs and spreadsheets is in document_page.';
+COMMENT ON TABLE document_page IS 'The text of every page of every PDF in document, extracted with pypdf, and of every sheet of every XLSX, extracted with openpyxl: one row per PDF page or sheet, page counted from 1. A sheet''s text starts with its name on the first line, then one line per non-empty row with cells separated by tabs, formulas as the value last saved in Excel. Search with ilike or regexp_matches on text, then read the matching pages whole. Most are Dutch (Belastingdienst, ING). Layout is lost: tables come out as lines of label and amount. A scanned PDF without a text layer has empty pages.';
 COMMENT ON TABLE tax_figure IS 'Figures from the owner''s Dutch income tax returns (aangifte) and assessments (aanslag, voorlopige aanslag), transcribed by hand from the PDF and checked by hand: one row per figure with the tax year, the document kind and date, section (Box 1, Box 3, Eigen woning, Totaal and so on) and item as printed, amount in EUR. document is the PDF''s name (document.name holds its slug), for anything not transcribed look in document_page.';
 COMMENT ON TABLE ing_account IS 'The owner''s ING accounts linked through Enable Banking (PSD2): the current account the mortgage is paid from. consent_until is when access ends; it has to be renewed by hand at /ing/auth on the collector before then.';
 COMMENT ON TABLE ing_balance IS 'Balances of the ING accounts, about every six hours since linking: balance_type is the PSD2 code (CLBD closing booked, ITAV interim available, and so on).';

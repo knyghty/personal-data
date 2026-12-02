@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "sentry-sdk==2.77.0", "uvicorn==0.37.0", "webauthn==3.0.1"]
+# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "sentry-sdk==2.77.0", "uvicorn==0.37.0", "webauthn==3.0.1"]
 # ///
 """Serve the DuckLake tables as a remote MCP server and update them as raw files arrive.
 
@@ -111,6 +111,8 @@ def _connect() -> duckdb.DuckDBPyConnection:
             con.execute(sync.secret())
         con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS personal (READ_ONLY); USE personal")
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
+        # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
+        con.execute("LOAD excel")
         con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}']")
         con.execute("SET TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
     except BaseException:
