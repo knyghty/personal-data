@@ -372,6 +372,9 @@ def build() -> int:
             if "No files found" not in str(e) and "does not exist" not in str(e):
                 failed.append(line)
             print(line, file=sys.stderr)
+            # The machine's log is the only other place the error shows; on the span it can be read in Sentry.
+            if span:
+                span.set_data("error", str(e)[:1000])
         if ordered:
             con.execute("SET preserve_insertion_order = false")
         if create_m and name:
