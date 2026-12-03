@@ -35,7 +35,7 @@ const LOOKBACK_SECS: i64 = 14 * 24 * 3600;
 const PACE_MS: u64 = if cfg!(test) { 0 } else { 250 };
 /// Requests per hourly run, so a long history backfills over several runs.
 const PAGES_PER_RUN: u64 = if cfg!(test) { 3 } else { 50 };
-/// Extra attempts for 5xx replies.
+/// Extra attempts for 5xx replies and network errors.
 const RETRIES: u64 = 2;
 /// Pause before the first retry, doubled for the second.
 const RETRY_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 2000 };
@@ -56,7 +56,7 @@ struct Api<'app> {
 
 impl Api<'_> {
     /// One page of listens before `max_ts` (exclusive), newest first, after `min_ts` (exclusive) when given.
-    /// Returns the body and the request. Retries 5xx and fails with `RateLimited` on a 429.
+    /// Returns the body and the request. Retries 5xx and network errors, and fails with `RateLimited` on a 429.
     async fn listens(&self, max_ts: i64, min_ts: Option<i64>) -> Result<(String, Value)> {
         let mut params = vec![("count", COUNT.to_string()), ("max_ts", max_ts.to_string())];
         if let Some(min) = min_ts {
@@ -75,18 +75,28 @@ impl Api<'_> {
             if let Some(token) = self.token.as_ref() {
                 builder = builder.header("Authorization", format!("Token {token}"));
             }
-            let resp = tri!(builder.send().await);
-            let status = resp.status();
-            let text = tri!(resp.text().await);
-            if status.is_success() {
-                return Ok((text, request));
-            }
-            let snippet: String = text.chars().take(300).collect();
-            let message = format!("listens {status}: {snippet}");
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                return Err(Error::msg(RateLimited(message)));
-            }
-            if !status.is_server_error() || attempt == RETRIES {
+            let message = match builder.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    match resp.text().await {
+                        Ok(text) if status.is_success() => return Ok((text, request)),
+                        Ok(text) => {
+                            let snippet: String = text.chars().take(300).collect();
+                            let message = format!("listens {status}: {snippet}");
+                            if status == StatusCode::TOO_MANY_REQUESTS {
+                                return Err(Error::msg(RateLimited(message)));
+                            }
+                            if !status.is_server_error() {
+                                bail!(message);
+                            }
+                            message
+                        }
+                        Err(error) => format!("listens: {error:#}"),
+                    }
+                }
+                Err(error) => format!("listens: {error:#}"),
+            };
+            if attempt == RETRIES {
                 bail!(message);
             }
             attempt = attempt.saturating_add(1);

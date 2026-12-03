@@ -9,6 +9,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::testing;
@@ -326,5 +328,46 @@ async fn unconfigured_is_skipped() -> Result<()> {
     let app = testing::app(&github);
     tri!(ListenBrainz.hourly(&app).await);
     ensure!(lock(&recorded).trees.is_empty(), "nothing committed");
+    Ok(())
+}
+
+/// A connection dropped before the reply is retried, not a failed run.
+#[tokio::test]
+async fn dropped_connections_are_retried() -> Result<()> {
+    let listen = Utc::now().timestamp().saturating_sub(60);
+    let (app, _recorded, _fake) = setup(vec![listen]).await;
+    // In front of the fake: close the first connection unanswered, then pass the rest through.
+    let listener = tri!(TcpListener::bind("127.0.0.1:0").await);
+    let addr = tri!(listener.local_addr());
+    let upstream = app
+        .cfg
+        .listenbrainz_api_url
+        .trim_start_matches("http://")
+        .to_owned();
+    drop(tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((mut client, _)) = listener.accept().await {
+            if mem::take(&mut first) {
+                drop(client);
+                continue;
+            }
+            let target = upstream.clone();
+            drop(tokio::spawn(async move {
+                if let Ok(mut server) = TcpStream::connect(target).await {
+                    drop(copy_bidirectional(&mut client, &mut server).await);
+                }
+            }));
+        }
+    }));
+    let (github, flaky_recorded) = testing::fake_github().await;
+    let flaky = testing::app_with(&github, |cfg| {
+        cfg.listenbrainz_user = Some("alex".to_owned());
+        cfg.listenbrainz_api_url = format!("http://{addr}");
+    });
+    tri!(ListenBrainz.hourly(&flaky).await);
+    ensure!(
+        tri!(committed(&flaky_recorded)) == [listen],
+        "the listen committed"
+    );
     Ok(())
 }
