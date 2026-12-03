@@ -478,6 +478,8 @@ FROM r;
 -- Health Auto Export buckets food per minute from the time of the export, so two exports of a meal disagree
 -- on its timestamp. The nutrition automation always sends whole days: for its metrics on a day it covers,
 -- keep only its newest file of that day.
+-- The newest file's value per name, time and source: an aggregate rather than a window over all 9 million rows,
+-- which held 2 GB in memory; an aggregate can spill to disk.
 CREATE OR REPLACE TABLE apple_sample AS
 WITH s AS (
   SELECT *, left(date, 10) AS day, filename LIKE '%/personal-data-sync-nutrition/%' AS whole_day
@@ -485,10 +487,13 @@ WITH s AS (
   WHERE name NOT IN ('heart_rate', 'sleep_analysis', 'blood_pressure')
 ),
 newest AS (SELECT day, max(filename) AS file FROM s WHERE whole_day GROUP BY day)
-SELECT name, units, strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, qty, source
-FROM s LEFT JOIN newest USING (day)
-WHERE newest.file IS NULL OR s.filename = newest.file OR name NOT IN (SELECT name FROM s WHERE whole_day)
-QUALIFY row_number() OVER (PARTITION BY name, date, source ORDER BY filename DESC) = 1;
+SELECT name, r.units, strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, r.qty, source
+FROM (
+  SELECT name, date, source, arg_max({'units': units, 'qty': qty}, filename) AS r
+  FROM s LEFT JOIN newest USING (day)
+  WHERE newest.file IS NULL OR s.filename = newest.file OR name NOT IN (SELECT name FROM s WHERE whole_day)
+  GROUP BY name, date, source
+);
 
 -- The newest file's reading per time. An aggregate rather than a window, so it can spill to disk.
 CREATE OR REPLACE TABLE apple_heart_rate AS
