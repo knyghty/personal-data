@@ -58,8 +58,18 @@ def statements(sql: str) -> list[str]:
     return [s.strip() for s in re.split(r";\s*$", sql, flags=re.M) if s.strip()]
 
 
+# Part of every table's key: changing it rebuilds every table, incremental ones from all their files, as after a
+# change to every statement. 2026-12-03: a full rebuild under the 1 GB build limit, before a smaller machine.
+EPOCH = "2026-12-03"
+
+
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def key_of(text: str) -> str:
+    """A table's key: its statement's digest, and the epoch."""
+    return digest(EPOCH + text)
 
 
 def batches(files: list[str]):
@@ -244,7 +254,7 @@ def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) 
     if not (m := CREATE.search(stmt)):
         raise ValueError(f"incremental statement is not CREATE OR REPLACE TABLE ... AS: {stmt[:60]}")
     name, body = m.groups()
-    key = digest(m.group(0))
+    key = key_of(m.group(0))
     stale = con.execute(
         "SELECT count(*) FROM staging._ingested WHERE tbl = ? AND digest <> ?", [name, key]
     ).fetchall()[0][0]
@@ -329,7 +339,7 @@ def build() -> int:
                 patterns = globs(stmt, names)
                 # A changed macro or variable changes the key of every table that uses it.
                 used = "".join(text for n, text in definitions.items() if uses(stmt, n))
-                key, seen = digest(stmt + used), inputs(patterns)
+                key, seen = key_of(stmt + used), inputs(patterns)
                 deps = reads(stmt, tables)
                 static = not patterns and not deps
                 # A table built by two statements, the second reading the first, keeps a record per statement.
@@ -340,7 +350,7 @@ def build() -> int:
                     state.set(record, key, seen)
                     rebuilt.add(name)
             elif comment_m and name:
-                key = digest(stmt)
+                key = key_of(stmt)
                 if name in rebuilt or built.get("comment:" + name, (None,))[0] != key:
                     con.execute(text)
                     state.set("comment:" + name, key, "")
