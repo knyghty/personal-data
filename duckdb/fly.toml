@@ -15,8 +15,10 @@ kill_timeout = "300s"
   LAKE_DATA = "/data/lake/"
   DUCKDB_MEMORY_LIMIT = "1GB"
   DUCKDB_THREADS = "2"
-  # At 1 GB the build ran out of memory on ha_history and dns_query from 2026-11-10.
-  DUCKDB_BUILD_MEMORY_LIMIT = "2GB"
+  # At 1 GB the build ran out of memory on ha_history and dns_query from 2026-11-10, before ha_history was built
+  # incrementally and dns_query kept one push per window. The rest of the 2 GB went to apple_sample's window over
+  # every Apple Health row, now an aggregate that spills to disk (temp files under RAW_ROOT/.tmp).
+  DUCKDB_BUILD_MEMORY_LIMIT = "1GB"
   # Idle this long, the server exits and the machine stops. It is woken about once an hour by the collector's run.
   IDLE_SECONDS = "180"
   # SENTRY_DSN (a secret) turns on traces; see telemetry.py. This hides the SDK's setup hint in the log.
