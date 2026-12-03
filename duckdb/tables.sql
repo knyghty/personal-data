@@ -1609,21 +1609,25 @@ ORDER BY station, day, filename DESC;
 -- KNMI EDR: 10-minute station data and daily grids at home, CoverageJSON with values aligned to the time axis.
 -- Typed rather than JSON, so a year of 10-minute values fits the build's memory.
 -- partition: year(ts), month(ts)
+-- read_text and json_transform rather than read_json, whose 128 MB read buffers ran out of memory from 2026-12-03,
+-- and the newest file's value by aggregate rather than DISTINCT ON over a sort of every row, so it can spill.
 CREATE OR REPLACE TABLE knmi_10min AS
 WITH c AS (
-  SELECT regexp_extract(filename, '-(0-20000-0-\d+)\.json$', 1) AS station_id, unnest(response.coverages) AS c, filename
-  FROM read_json('raw/knmi_edr/ten_minute/**/*.json', filename = true, maximum_object_size = 67108864,
-                 columns = {response: 'STRUCT(coverages STRUCT(domain STRUCT(axes STRUCT(t STRUCT("values" TIMESTAMPTZ[]))),
-                                                              ranges MAP(VARCHAR, STRUCT("values" DOUBLE[])))[])'})
+  SELECT regexp_extract(filename, '-(0-20000-0-\d+)\.json$', 1) AS station_id, filename,
+         unnest(json_transform(content, '{"response": {"coverages": [{"domain": {"axes": {"t": {"values": ["TIMESTAMPTZ"]}}},
+           "ranges": "MAP(VARCHAR, STRUCT(\"values\" DOUBLE[]))"}]}}').response.coverages) AS c
+  FROM read_text('raw/knmi_edr/ten_minute/**/*.json')
 ), p AS (
   SELECT station_id, filename, c.domain.axes.t."values" AS times, unnest(map_entries(c.ranges)) AS r FROM c
+), v AS (
+  SELECT station_id, filename, unnest(times) AS ts, r.key AS parameter, unnest(r.value."values") AS value FROM p
 )
-SELECT DISTINCT ON (station_id, ts, parameter)
-       right(station_id, 3)::INT AS station,
+SELECT right(station_id, 3)::INT AS station,
        CASE right(station_id, 3)::INT WHEN 240 THEN 'Schiphol' WHEN 225 THEN 'IJmuiden' WHEN 257 THEN 'Wijk aan Zee' END AS name,
-       unnest(times) AS ts, r.key AS parameter, unnest(r.value."values") AS value
-FROM p
-ORDER BY station_id, ts, parameter, filename DESC;
+       ts, parameter, arg_max_null(value, filename) AS value
+FROM v
+GROUP BY station_id, ts, parameter
+ORDER BY station, ts, parameter;
 
 -- Each station's files describe only its own parameters, so take the newest description of each over all files.
 CREATE OR REPLACE TABLE knmi_10min_parameter AS
