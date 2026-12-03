@@ -86,31 +86,44 @@ SELECT n.id, n.date::DATE AS wake_date, to_timestamp(n.startdate) AS in_bed, to_
 FROM n
 QUALIFY row_number() OVER (PARTITION BY n.id ORDER BY n.modified DESC) = 1;
 
+-- Read like withings_intraday below: read_json took 450 MB for 23 MB of files.
 CREATE OR REPLACE TABLE withings_sleep_stage AS
+WITH s AS (
+  SELECT unnest(json_transform(content, '{"response": {"body": {"series": [{"startdate": "BIGINT", "enddate": "BIGINT",
+    "state": "BIGINT", "model": "VARCHAR"}]}}}').response.body.series) AS s
+  FROM read_text('raw/withings/sleep/**/*.json')
+)
 SELECT DISTINCT to_timestamp(s.startdate) AS start_ts, to_timestamp(s.enddate) AS end_ts,
        (s.enddate - s.startdate) / 60 AS minutes, s.state, s.model
-FROM read_json('raw/withings/sleep/**/*.json', union_by_name = true),
-     unnest(response.body.series) AS t(s);
+FROM s;
 
 CREATE OR REPLACE TABLE withings_sleep_minute AS
 WITH s AS (
-  SELECT unnest(response.body.series) AS s
-  FROM read_json('raw/withings/sleep/**/*.json', union_by_name = true)
+  SELECT unnest(json_transform(content, '{"response": {"body": {"series": [{"model": "VARCHAR", "hr": "MAP(VARCHAR, BIGINT)",
+    "rr": "MAP(VARCHAR, DOUBLE)", "snoring": "MAP(VARCHAR, DOUBLE)", "rmssd": "MAP(VARCHAR, DOUBLE)",
+    "sdnn_1": "MAP(VARCHAR, DOUBLE)", "mvt_score": "MAP(VARCHAR, DOUBLE)"}]}}}').response.body.series) AS s
+  FROM read_text('raw/withings/sleep/**/*.json')
 )
-SELECT DISTINCT to_timestamp(e.key::BIGINT) AS ts, e.value AS hr,
-       try_cast(s.rr[e.key] AS DOUBLE) AS rr, try_cast(s.snoring[e.key] AS DOUBLE) AS snoring,
-       try_cast(s.rmssd[e.key] AS DOUBLE) AS rmssd, try_cast(s.sdnn_1[e.key] AS DOUBLE) AS sdnn,
-       try_cast(s.mvt_score[e.key] AS DOUBLE) AS movement, s.model
+SELECT DISTINCT to_timestamp(e.key::BIGINT) AS ts, e.value AS hr, s.rr[e.key] AS rr, s.snoring[e.key] AS snoring,
+       s.rmssd[e.key] AS rmssd, s.sdnn_1[e.key] AS sdnn, s.mvt_score[e.key] AS movement, s.model
 FROM s, unnest(map_entries(s.hr)) AS t(e);
 
+-- read_json holds every file it reads parsed at once, and infers a struct per file: 40 MB of these files took 1.4 GB.
+-- read_text and json_transform to just the fields needed parse one file at a time; the series map is unnested
+-- in the select list, so no row carries the whole file.
 CREATE OR REPLACE TABLE withings_intraday AS
+WITH e AS (
+  SELECT unnest(map_entries(json_transform(content, '{"response": {"body": {"series":
+    "MAP(VARCHAR, STRUCT(duration BIGINT, heart_rate BIGINT, steps BIGINT, calories DOUBLE, distance DOUBLE, elevation BIGINT, sdnn1 BIGINT, rmssd BIGINT, hrv_quality BIGINT, spo2_auto BIGINT, model VARCHAR))"
+    }}}').response.body.series)) AS e
+  FROM read_text('raw/withings/intraday_activity/**/*.json')
+)
 SELECT DISTINCT to_timestamp(e.key::BIGINT) AS ts, e.value.duration AS duration_s,
        e.value.heart_rate AS hr, e.value.steps AS steps, e.value.calories AS kcal,
        e.value.distance AS distance_m, e.value.elevation AS elevation_m,
        e.value.sdnn1 AS sdnn, e.value.rmssd AS rmssd, e.value.hrv_quality AS hrv_quality,
        e.value.spo2_auto AS spo2, e.value.model AS model
-FROM read_json('raw/withings/intraday_activity/**/*.json', union_by_name = true),
-     unnest(map_entries(response.body.series)) AS t(e);
+FROM e;
 
 CREATE OR REPLACE TABLE withings_activity_day AS
 SELECT a.date::DATE AS day, a.model, a.steps, a.distance AS distance_m, a.elevation AS elevation_m,
@@ -305,14 +318,16 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, bssid, channel ORDER BY ts) = 1
 -- reason starts with Filtered when AdGuard blocked the query; cached means it answered from its cache.
 -- client_name comes from the UniFi client table at push time and is null for devices it did not know.
 -- Keep the latest push per window before unnesting: a window over every query row ran out of memory in DuckDB 1.5.
+-- read_text and json_transform rather than read_json, which holds every file it reads parsed at once.
 CREATE OR REPLACE TABLE dns_query AS
 WITH push AS (
-  SELECT sent_at, clients, adguard
-  FROM read_json('raw/network/push/**/*.json',
-                 columns = {sent_at: 'VARCHAR', clients: 'MAP(VARCHAR, VARCHAR)',
-                            adguard: 'STRUCT(since VARCHAR, "until" VARCHAR, raw_count INTEGER, truncated BOOLEAN, queries STRUCT(client VARCHAR, domain VARCHAR, type VARCHAR, status VARCHAR, reason VARCHAR, cached BOOLEAN, count INTEGER)[])'},
-                 maximum_object_size = 67108864)
-  QUALIFY row_number() OVER (PARTITION BY adguard.since ORDER BY sent_at DESC) = 1
+  SELECT j.sent_at, j.clients, j.adguard
+  FROM (SELECT json_transform(content, '{"sent_at": "VARCHAR", "clients": "MAP(VARCHAR, VARCHAR)",
+          "adguard": {"since": "VARCHAR", "until": "VARCHAR", "raw_count": "INTEGER", "truncated": "BOOLEAN",
+                      "queries": [{"client": "VARCHAR", "domain": "VARCHAR", "type": "VARCHAR", "status": "VARCHAR",
+                                   "reason": "VARCHAR", "cached": "BOOLEAN", "count": "INTEGER"}]}}') AS j
+        FROM read_text('raw/network/push/**/*.json'))
+  QUALIFY row_number() OVER (PARTITION BY j.adguard.since ORDER BY j.sent_at DESC) = 1
 )
 SELECT adguard.since::TIMESTAMPTZ AS from_ts, adguard."until"::TIMESTAMPTZ AS to_ts, q.client AS client_ip,
        clients[q.client] AS client_name, q.domain, q.type AS record_type, q.status, q.reason, q.cached, q.count
