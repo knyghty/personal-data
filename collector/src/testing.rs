@@ -28,7 +28,7 @@ use tokio_util::task::TaskTracker;
 use tracing::error;
 use uuid::Uuid;
 
-use crate::app::{App, Config};
+use crate::app::{App, Config, FlyConfig};
 use crate::github::GitHub;
 use crate::monitor::{Cron, Routine};
 use crate::raw::Raw;
@@ -137,6 +137,7 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         enable_banking_key: None,
         enable_banking_url: "http://localhost".into(),
         fdsn_url: String::new(),
+        fly: fly_config(),
         github_activity_token: None,
         github_api: github_api.into(),
         github_user: None,
@@ -271,6 +272,20 @@ fn fake_raw(api: &str, http: reqwest::Client) -> Raw {
         defer_ingest: AtomicBool::new(false),
         pending: AsyncMutex::default(),
         runs: AtomicUsize::new(0),
+    }
+}
+
+/// The `fly` source's settings: two apps, no token.
+#[expect(
+    clippy::single_call_fn,
+    reason = "split out of `app_with`, which is over `too_many_lines` otherwise"
+)]
+fn fly_config() -> FlyConfig {
+    FlyConfig {
+        apps: vec!["collector-app".into(), "query-app".into()],
+        machines_url: "http://localhost".into(),
+        prometheus_url: "http://localhost".into(),
+        token: None,
     }
 }
 
