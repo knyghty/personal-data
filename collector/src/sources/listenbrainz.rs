@@ -56,8 +56,9 @@ struct Api<'app> {
 
 impl Api<'_> {
     /// One page of listens before `max_ts` (exclusive), newest first, after `min_ts` (exclusive) when given.
-    /// Returns the body and the request. Retries 5xx and network errors, and fails with `RateLimited` on a 429.
-    async fn listens(&self, max_ts: i64, min_ts: Option<i64>) -> Result<(String, Value)> {
+    /// Returns the body, its parsed reply and the request. Retries 5xx, network errors and success replies that are not
+    /// JSON, and fails with `RateLimited` on a 429.
+    async fn listens(&self, max_ts: i64, min_ts: Option<i64>) -> Result<(String, Value, Value)> {
         let mut params = vec![("count", COUNT.to_string()), ("max_ts", max_ts.to_string())];
         if let Some(min) = min_ts {
             params.push(("min_ts", min.to_string()));
@@ -79,7 +80,15 @@ impl Api<'_> {
                 Ok(resp) => {
                     let status = resp.status();
                     match resp.text().await {
-                        Ok(text) if status.is_success() => return Ok((text, request)),
+                        Ok(text) if status.is_success() => {
+                            match serde_json::from_str::<Value>(&text) {
+                                Ok(reply) => return Ok((text, reply, request)),
+                                Err(error) => {
+                                    let snippet: String = text.chars().take(100).collect();
+                                    format!("parse listens: {error}: {snippet}")
+                                }
+                            }
+                        }
                         Ok(text) => {
                             let snippet: String = text.chars().take(300).collect();
                             let message = format!("listens {status}: {snippet}");
@@ -197,8 +206,7 @@ impl Pull {
                 return Ok(());
             }
             self.pages = self.pages.saturating_add(1);
-            let (text, request) = tri!(api.listens(cursor, None).await);
-            let reply: Value = tri!(serde_json::from_str(&text).context("parse listens"));
+            let (text, reply, request) = tri!(api.listens(cursor, None).await);
             let page = listens(&reply);
             let times: Vec<i64> = page.iter().filter_map(listened_at).collect();
             let (Some(&oldest), Some(&newest)) = (times.iter().min(), times.iter().max()) else {
@@ -229,11 +237,10 @@ impl Pull {
         let mut request = Value::Null;
         while self.pages < PAGES_PER_RUN {
             self.pages = self.pages.saturating_add(1);
-            let (text, asked) = tri!(api.listens(max_ts, Some(min_ts)).await);
+            let (_text, reply, asked) = tri!(api.listens(max_ts, Some(min_ts)).await);
             if request.is_null() {
                 request = asked;
             }
-            let reply: Value = tri!(serde_json::from_str(&text).context("parse listens"));
             let page = listens(&reply);
             let Some(oldest) = page.iter().filter_map(listened_at).min() else {
                 break;

@@ -23,6 +23,8 @@ type Fake = Arc<Mutex<Seen>>;
 struct Seen {
     /// Authorization header of every request.
     auth: Vec<Option<String>>,
+    /// Answer this many requests with a 200 that is not JSON, as a proxy page or a cut-off body would be.
+    garbled: usize,
     /// Answer 429 once this many requests were served.
     limit_after: Option<usize>,
     /// Listen times, any order.
@@ -95,6 +97,10 @@ async fn setup(history: Vec<i64>) -> (Arc<App>, testing::Shared, Fake) {
             .is_some_and(|limit| seen.queries.len() > limit)
         {
             return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+        }
+        if seen.garbled > 0 {
+            seen.garbled = seen.garbled.saturating_sub(1);
+            return (StatusCode::OK, "<html>try again</html>").into_response();
         }
         let max_ts = param(&query, "max_ts").unwrap_or(i64::MAX);
         let min_ts = param(&query, "min_ts").unwrap_or(i64::MIN);
@@ -264,6 +270,27 @@ async fn rate_limit_stops_the_run_and_keeps_progress() -> Result<()> {
     tri!(ListenBrainz.hourly(&app).await);
     tri!(ListenBrainz.hourly(&app).await);
     ensure!(tri!(committed(&recorded)) == all, "every listen committed");
+    Ok(())
+}
+
+/// A success reply that is not JSON is retried, and fails the run only when it persists.
+#[tokio::test]
+async fn non_json_replies_are_retried() -> Result<()> {
+    let listen = Utc::now().timestamp().saturating_sub(60);
+    let (app, recorded, fake) = setup(vec![listen]).await;
+    lock(&fake).garbled = 1;
+    tri!(ListenBrainz.hourly(&app).await);
+    ensure!(
+        tri!(committed(&recorded)) == [listen],
+        "the listen committed"
+    );
+
+    let (broken, _broken_recorded, broken_fake) = setup(vec![listen]).await;
+    lock(&broken_fake).garbled = usize::MAX;
+    let Err(error) = ListenBrainz.hourly(&broken).await else {
+        bail!("the run should fail");
+    };
+    ensure!(format!("{error:#}").contains("parse listens"), "{error:#}");
     Ok(())
 }
 
