@@ -93,6 +93,8 @@ pub(crate) struct Config {
     pub enable_banking_url: String,
     /// KNMI's FDSN seismology service. Empty turns the source off.
     pub fdsn_url: String,
+    /// Where the `fly` source reads the pipeline's own Fly usage.
+    pub fly: FlyConfig,
     /// Token for the GitHub activity source.
     pub github_activity_token: Option<String>,
     /// GitHub API base, shared by the data repo client and the activity source.
@@ -209,6 +211,18 @@ pub(crate) struct Config {
     pub youtube_api_url: String,
     /// The zwemwater.nl home page.
     pub zwemwater_url: String,
+}
+
+/// Where the `fly` source reads the pipeline's own Fly usage.
+pub(crate) struct FlyConfig {
+    /// Fly apps whose machine uptime, sizes and volumes it records.
+    pub apps: Vec<String>,
+    /// The Fly Machines API base.
+    pub machines_url: String,
+    /// Fly's managed Prometheus for the organization, e.g. `https://api.fly.io/prometheus/personal`.
+    pub prometheus_url: String,
+    /// A read-only Fly token for the organization (`fly tokens create readonly`). Without it the source is off.
+    pub token: Option<String>,
 }
 
 /// One failed job of a run.
@@ -608,6 +622,7 @@ impl Env {
             enable_banking_key: self.get("ENABLE_BANKING_KEY"),
             enable_banking_url: "https://api.enablebanking.com".into(),
             fdsn_url: "https://rdsa.knmi.nl".into(),
+            fly: self.fly(),
             github_activity_token: self.get("GITHUB_ACTIVITY_TOKEN"),
             github_api,
             github_user: self.get("GITHUB_USER"),
@@ -713,6 +728,19 @@ impl Env {
                 Cron::default()
             })
         })
+    }
+
+    /// The `fly` source's settings: `FLY_METRICS_TOKEN`, and `FLY_APPS` and `FLY_ORG` to change the defaults.
+    fn fly(&self) -> FlyConfig {
+        FlyConfig {
+            apps: self.list("FLY_APPS", "glimmering-voice-610,dawn-meadowbrook-804"),
+            machines_url: "https://api.machines.dev".into(),
+            prometheus_url: format!(
+                "https://api.fly.io/prometheus/{}",
+                self.get("FLY_ORG").unwrap_or_else(|| "personal".into())
+            ),
+            token: self.get("FLY_METRICS_TOKEN"),
+        }
     }
 
     /// A non-empty variable.
