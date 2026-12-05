@@ -15,6 +15,8 @@ pub(super) mod github_activity;
 pub(super) mod gmail;
 pub(super) mod google;
 pub(super) mod home_assistant;
+// Exported, so that `Flex` can be `pub(crate)` for the re-export below.
+pub mod ibkr;
 pub(super) mod kindle;
 pub(super) mod knmi;
 pub(super) mod knmi_edr;
@@ -41,6 +43,7 @@ use async_trait::async_trait;
 use axum::Router;
 
 pub(super) use degiro::Login as DegiroLogin;
+pub(super) use ibkr::Flex as IbkrFlex;
 
 use crate::app::App;
 
@@ -105,6 +108,7 @@ pub(crate) fn all() -> Vec<Box<dyn Source>> {
         Box::new(moneybird::Moneybird),
         Box::new(degiro::PERSONAL),
         Box::new(degiro::PENSION),
+        Box::new(ibkr::Ibkr),
         Box::new(enable_banking::ING),
         Box::new(offers::Offers),
         Box::new(query_server::QueryServer),

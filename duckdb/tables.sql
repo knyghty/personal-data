@@ -797,6 +797,111 @@ QUALIFY row_number() OVER (PARTITION BY m.account, coalesce(m.id::VARCHAR, m.ts:
                            ORDER BY m.fetched_at DESC) = 1
 ORDER BY ts;
 
+-- Interactive Brokers ---------------------------------------------------------------
+-- Daily Activity Flex reports (raw/ibkr/statement), one file per date window holding a statement per account, each
+-- with every section the query has as {Section: [rows]}, a row being the XML element's attributes plus _tag. Windows
+-- overlap (each run fetches the last week again, and the backfill), so every table keeps the newest copy of a row.
+-- Dates come as yyyyMMdd and times as yyyyMMdd;HHmmss in US Eastern time, as the portal shows them.
+
+CREATE OR REPLACE MACRO ibkr_date(s) AS try_strptime(nullif(s, ''), ['%Y%m%d', '%Y-%m-%d'])::DATE;
+CREATE OR REPLACE MACRO ibkr_ts(s) AS
+  timezone('America/New_York', try_strptime(nullif(s, ''), ['%Y%m%d;%H%M%S', '%Y%m%d %H%M%S', '%Y%m%d,%H%M%S', '%Y%m%d']));
+CREATE OR REPLACE MACRO ibkr_num(s) AS try_cast(nullif(s, '') AS DOUBLE);
+
+CREATE OR REPLACE TABLE ibkr_row AS
+WITH f AS (
+  SELECT filename, content::JSON AS j FROM read_text('raw/ibkr/statement/**/*.json')
+), s AS (
+  SELECT filename, (j->>'fetched_at')::TIMESTAMPTZ AS fetched_at, unnest(from_json(j->'response'->'statements', '["JSON"]')) AS st
+  FROM f
+), k AS (
+  SELECT filename, fetched_at, st, unnest(json_keys(st->'sections')) AS section FROM s
+)
+SELECT st->>'accountId' AS account, section, r->>'_tag' AS tag, r AS j,
+       ibkr_date(st->>'fromDate') AS from_date, ibkr_date(st->>'toDate') AS to_date, fetched_at, filename
+FROM k, unnest(from_json(st->'sections'->section, '["JSON"]')) AS t(r);
+
+CREATE OR REPLACE TABLE ibkr_account AS
+SELECT account, j->>'name' AS name, j->>'acctAlias' AS alias, j->>'currency' AS base_currency,
+       j->>'accountType' AS account_type, j->>'customerType' AS customer_type,
+       ibkr_date(j->>'dateOpened') AS opened, ibkr_date(j->>'dateFunded') AS funded, ibkr_date(j->>'dateClosed') AS closed,
+       j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'AccountInformation'
+QUALIFY row_number() OVER (PARTITION BY account ORDER BY fetched_at DESC, to_date DESC) = 1;
+
+CREATE OR REPLACE TABLE ibkr_nav_day AS
+SELECT account, ibkr_date(j->>'reportDate') AS day, j->>'currency' AS currency,
+       ibkr_num(j->>'cash') AS cash, ibkr_num(j->>'stock') AS stock, ibkr_num(j->>'funds') AS funds,
+       ibkr_num(j->>'bonds') AS bonds, ibkr_num(j->>'options') AS options, ibkr_num(j->>'crypto') AS crypto,
+       ibkr_num(j->>'dividendAccruals') AS dividend_accruals, ibkr_num(j->>'interestAccruals') AS interest_accruals,
+       ibkr_num(j->>'total') AS total, ibkr_num(j->>'totalLong') AS total_long, ibkr_num(j->>'totalShort') AS total_short,
+       j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'EquitySummaryByReportDateInBase' AND ibkr_date(j->>'reportDate') IS NOT NULL
+QUALIFY row_number() OVER (PARTITION BY account, day ORDER BY fetched_at DESC, to_date DESC) = 1
+ORDER BY account, day;
+
+CREATE OR REPLACE TABLE ibkr_trade AS
+SELECT account, coalesce(j->>'transactionID', j->>'tradeID') AS id, j->>'tradeID' AS trade_id,
+       ibkr_ts(j->>'dateTime') AS ts, ibkr_date(j->>'tradeDate') AS trade_date, ibkr_date(j->>'settleDateTarget') AS settle_date,
+       j->>'symbol' AS symbol, j->>'description' AS description, j->>'isin' AS isin, j->>'conid' AS conid,
+       j->>'assetCategory' AS asset_category, j->>'currency' AS currency, ibkr_num(j->>'fxRateToBase') AS fx_rate_to_base,
+       j->>'buySell' AS buy_sell, ibkr_num(j->>'quantity') AS quantity, ibkr_num(j->>'tradePrice') AS price,
+       ibkr_num(j->>'proceeds') AS proceeds, ibkr_num(j->>'ibCommission') AS commission, j->>'ibCommissionCurrency' AS commission_currency,
+       ibkr_num(j->>'taxes') AS taxes, ibkr_num(j->>'netCash') AS net_cash, ibkr_num(j->>'netCash') * ibkr_num(j->>'fxRateToBase') AS net_cash_base,
+       ibkr_num(j->>'cost') AS cost, ibkr_num(j->>'fifoPnlRealized') AS realized_pnl, j->>'openCloseIndicator' AS open_close,
+       j->>'exchange' AS exchange, j->>'orderType' AS order_type, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'Trade' AND coalesce(j->>'levelOfDetail', 'EXECUTION') = 'EXECUTION'
+QUALIFY row_number() OVER (PARTITION BY account, id ORDER BY fetched_at DESC, to_date DESC) = 1
+ORDER BY ts;
+
+CREATE OR REPLACE TABLE ibkr_cash_transaction AS
+SELECT account, coalesce(nullif(j->>'transactionID', ''), md5(j::VARCHAR)) AS id, j->>'type' AS type,
+       ibkr_ts(j->>'dateTime') AS ts, ibkr_date(j->>'reportDate') AS report_date, ibkr_date(j->>'settleDate') AS settle_date,
+       j->>'currency' AS currency, ibkr_num(j->>'fxRateToBase') AS fx_rate_to_base, ibkr_num(j->>'amount') AS amount,
+       ibkr_num(j->>'amount') * ibkr_num(j->>'fxRateToBase') AS amount_base,
+       j->>'symbol' AS symbol, j->>'isin' AS isin, j->>'conid' AS conid, j->>'description' AS description, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'CashTransaction' AND coalesce(j->>'levelOfDetail', 'DETAIL') = 'DETAIL'
+QUALIFY row_number() OVER (PARTITION BY account, id ORDER BY fetched_at DESC, to_date DESC) = 1
+ORDER BY ts;
+
+CREATE OR REPLACE TABLE ibkr_position AS
+SELECT account, coalesce(ibkr_date(j->>'reportDate'), to_date) AS day, j->>'conid' AS conid, j->>'symbol' AS symbol,
+       j->>'description' AS description, j->>'isin' AS isin, j->>'assetCategory' AS asset_category,
+       j->>'currency' AS currency, ibkr_num(j->>'fxRateToBase') AS fx_rate_to_base, ibkr_num(j->>'position') AS quantity,
+       ibkr_num(j->>'markPrice') AS price, ibkr_num(j->>'positionValue') AS value,
+       ibkr_num(j->>'positionValue') * ibkr_num(j->>'fxRateToBase') AS value_base, ibkr_num(j->>'costBasisMoney') AS cost_basis,
+       ibkr_num(j->>'fifoPnlUnrealized') AS unrealized_pnl, ibkr_num(j->>'percentOfNAV') AS percent_of_nav, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'OpenPosition' AND coalesce(j->>'levelOfDetail', 'SUMMARY') = 'SUMMARY'
+QUALIFY row_number() OVER (PARTITION BY account, day, conid ORDER BY fetched_at DESC) = 1
+ORDER BY account, day, symbol;
+
+CREATE OR REPLACE TABLE ibkr_cash_balance AS
+SELECT account, j->>'currency' AS currency, coalesce(ibkr_date(j->>'fromDate'), from_date) AS from_date,
+       coalesce(ibkr_date(j->>'toDate'), to_date) AS to_date, ibkr_num(j->>'startingCash') AS starting_cash,
+       ibkr_num(j->>'endingCash') AS ending_cash, ibkr_num(j->>'endingSettledCash') AS ending_settled_cash,
+       ibkr_num(j->>'depositWithdrawals') AS deposits_withdrawals, ibkr_num(j->>'dividends') AS dividends,
+       ibkr_num(j->>'commissions') AS commissions, j->>'levelOfDetail' AS level_of_detail, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'CashReportCurrency'
+QUALIFY row_number() OVER (PARTITION BY account, currency, from_date, to_date, level_of_detail ORDER BY fetched_at DESC) = 1
+ORDER BY account, to_date, currency;
+
+CREATE OR REPLACE TABLE ibkr_transfer AS
+SELECT account, coalesce(nullif(j->>'transactionID', ''), md5(j::VARCHAR)) AS id, ibkr_ts(j->>'dateTime') AS ts,
+       ibkr_date(j->>'date') AS day, j->>'type' AS type, j->>'direction' AS direction, j->>'symbol' AS symbol,
+       j->>'description' AS description, j->>'isin' AS isin, j->>'currency' AS currency, ibkr_num(j->>'quantity') AS quantity,
+       ibkr_num(j->>'positionAmount') AS position_amount, ibkr_num(j->>'cashTransfer') AS cash, j->>'account' AS other_account,
+       j->>'company' AS company, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'Transfer'
+QUALIFY row_number() OVER (PARTITION BY account, id ORDER BY fetched_at DESC) = 1
+ORDER BY ts;
+
+CREATE OR REPLACE TABLE ibkr_instrument AS
+SELECT j->>'conid' AS conid, j->>'symbol' AS symbol, j->>'description' AS description, j->>'isin' AS isin,
+       j->>'assetCategory' AS asset_category, j->>'subCategory' AS sub_category, j->>'currency' AS currency,
+       j->>'listingExchange' AS exchange, j->>'issuer' AS issuer, j AS raw, fetched_at
+FROM ibkr_row WHERE tag = 'SecurityInfo' AND (j->>'conid') IS NOT NULL
+QUALIFY row_number() OVER (PARTITION BY conid ORDER BY fetched_at DESC) = 1;
+
 -- Steam --------------------------------------------------------------------------
 -- owned_games is stored only when the library changes, so its playtime is stale; playtime comes from recently_played.
 
@@ -2797,6 +2902,15 @@ COMMENT ON TABLE bunq_invoice IS 'Invoices bunq charged (subscription fees).';
 COMMENT ON TABLE degiro_portfolio_day IS 'The owner''sDEGIRO accounts per day, account personal or pension, from the daily snapshot of the web trader (since November 2026, one row per account and day collected): positions_value is the sum of the product positions in EUR, total_cash the cash balance (totalCash), total_value their sum, net_liquidation DEGIRO''s own net liquidation value (reportNetliq) when it sends one, deposits the net money paid in over the account''s life (totalDepositWithdrawal), unrealized_pl the sum of the positions'' profit and loss against cost. totals holds every totalPortfolio field as DEGIRO sent it. Start here for net worth questions, with bunq_account for the bank side.';
 COMMENT ON TABLE degiro_position IS 'Each DEGIRO position per account (personal or pension) and snapshot day: position_id is the product id for position_type PRODUCT (name, symbol, isin, currency and product_type from degiro_product), or a cash line such as FLATEX_EUR for CASH. size is the number held (or the cash amount), price the last price in the product''s currency, value_eur the value in EUR, break_even_price the average cost, pl_eur the unrealised profit or loss in EUR. A position sold entirely drops out, or lingers with size 0 until DEGIRO drops it.';
 COMMENT ON TABLE degiro_transaction IS 'Every DEGIRO trade, in account personal or pension: buysell B or S, quantity (negative for a sale), price in the product''s currency, total the trade value in that currency, total_eur in EUR, fee_eur and fx_fee_eur the costs, total_with_fees_eur what the cash balance changed by (negative for a buy). Joined to degiro_product for name, symbol and isin. From the account''s start.';
+COMMENT ON TABLE ibkr_row IS 'Every row of every Interactive Brokers Activity Flex report, for the sections the other ibkr_ tables do not cover (about 50: corporate actions, dividend and interest accruals, change in NAV, MTM and realized/unrealized performance, statement of funds, transaction fees, lots, orders, wash sales and more). account is the IBKR account (U30014998 alias wynnquant, U29635416), section the XML section (Trades, CashTransactions, ChangeInNAV, ...), tag the row element (Trade, Order, Lot, ...), j its attributes as IBKR named them, all strings. from_date and to_date are the report window; windows overlap, so take the newest fetched_at per natural key. Dates are yyyyMMdd and times yyyyMMdd;HHmmss US Eastern: use ibkr_date(), ibkr_ts() and ibkr_num() on them.';
+COMMENT ON TABLE ibkr_account IS 'The owner''s Interactive Brokers accounts (both in one Flex query): name, alias, base_currency, account_type, opened, funded, closed; raw holds every AccountInformation field.';
+COMMENT ON TABLE ibkr_nav_day IS 'Net asset value of each Interactive Brokers account per day, in the account''s base currency: cash, stock, funds, bonds, options, crypto, accruals and total. Start here for IBKR net worth over time, with degiro_portfolio_day and bunq for the rest.';
+COMMENT ON TABLE ibkr_trade IS 'Every Interactive Brokers trade execution: ts (UTC), trade_date, symbol, isin, conid, asset_category, buy_sell, quantity, price, proceeds and net_cash in the trade currency (net_cash_base in base currency), commission, taxes, cost, realized_pnl (FIFO), open_close. raw has every field; orders, lots and wash sales are in ibkr_row.';
+COMMENT ON TABLE ibkr_cash_transaction IS 'Interactive Brokers cash movements at detail level: type (Dividends, Withholding Tax, Deposits/Withdrawals, Broker Interest Received, Other Fees, ...), ts, report_date, amount in currency and amount_base in base currency, symbol and isin for dividends and taxes.';
+COMMENT ON TABLE ibkr_position IS 'Interactive Brokers open positions at the end of each report window (daily from the daily runs): quantity, price (mark), value in the position currency and value_base in base currency, cost_basis, unrealized_pnl, percent_of_nav. Lot-level rows are in ibkr_row (tag Lot).';
+COMMENT ON TABLE ibkr_cash_balance IS 'Interactive Brokers cash report per account, currency and period: starting and ending cash, settled cash, deposits/withdrawals, dividends, commissions; level_of_detail says whether a row is a currency or the base-currency summary.';
+COMMENT ON TABLE ibkr_transfer IS 'Interactive Brokers position and cash transfers in and out (ACATS, internal and so on): type, direction, symbol, quantity, cash, other_account and company.';
+COMMENT ON TABLE ibkr_instrument IS 'Instruments seen in the Interactive Brokers reports, newest description per conid: symbol, description, isin, asset_category, currency, exchange, issuer.';
 COMMENT ON TABLE degiro_cash_movement IS 'Every booking on a DEGIRO cash account, account personal or pension: type (CASH_TRANSACTION for deposits and withdrawals, TRANSACTION for trades, also dividends, fees, interest, FX), description as DEGIRO shows it (Dutch), change in currency, balance the account balance after it, product_id with name and symbol when a product is involved. Deposits and withdrawals also appear in bunq_payment as transfers to and from DEGIRO (flatex Bank), so do not add the two up.';
 COMMENT ON TABLE degiro_product IS 'Every product that appeared in the owner''s DEGIRO positions, trades or cash movements, as DEGIRO describes it: name, symbol, isin, currency, product_type (ETF, STOCK, ...), exchange_id, and the close price on the day first seen. raw has every field.';
 COMMENT ON TABLE steam_game IS 'Owned Steam games.';

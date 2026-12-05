@@ -40,6 +40,7 @@ Sources and types:
 | water | `temperature` per Rijkswaterstaat station, daily `swimming_spots` from zwemwater.nl | hourly, only new measurements; spots daily, only on change |
 | kindle | daily `library` (XML), `whispersync` (read states, Vocabulary Builder), `sidecars` (positions, highlights, notes per book) | daily, only on change |
 | audible | daily `library`, `stats` (listening time per day and month), `positions` | daily, only on change |
+| ibkr | daily `statement`: an Activity Flex report (every section, both accounts) per date window, as JSON | daily, history backfilled to the account's opening |
 | degiro, degiro_pension | daily `portfolio` (positions, totals, cash funds), `transaction` and `account_overview` (cash movements) per date window, `product` (each product once) | daily, history backfilled from 2010 |
 | google | per account, every file of the Data Portability archives: My Activity (YouTube, Maps, Search), YouTube subscriptions, comments, playlists, Maps places | daily, snapshots only on change |
 | gmail | per account `message`: headers, labels and size of every mail, whole messages only from `GMAIL_FULL_SENDERS`; daily `labels`, `profile` | hourly, new mail only; daily only on change |
@@ -500,6 +501,15 @@ Each daily run logs in, reads the account number, and stores the trading update 
 If DEGIRO asks for a captcha or an approval in its app, the run fails with that text: log in once in a browser. The password, the TOTP secret and the session id never reach the repo, the logs or the issues: stored requests name the endpoint and window only, and errors drop the URL.
 
 Expected volume: a few KB per day, plus the history once.
+
+### Interactive Brokers
+
+The `ibkr` source pulls the owner's Interactive Brokers accounts through IBKR's official [Flex Web Service](https://www.interactivebrokers.com/docs/web-api/flex-web-service/introduction) (v3). It is the only unattended API IBKR offers individual accounts: the Web API's OAuth is for advisors and businesses.
+
+1. In the IBKR portal, under Performance & Reports, Flex Queries, create an Activity Flex Query with every account selected, the sections wanted (all of them, with Select All fields), format XML, dates `yyyyMMdd`, times `HHmmss`, separator `;`. Put its Query ID in `IBKR_FLEX_QUERY_ID` in `collector/fly.toml`.
+2. Under Flex Web Service Configuration, turn the service on and generate a token (valid up to a year, no IP restriction, since Fly's addresses change). Set it as the `IBKR_FLEX_TOKEN` secret. When it expires the run fails with code 1012: generate a new one.
+
+Each daily run fetches from a week before the last run to yesterday, in windows of 92 days, and backfills eight windows a run back to the account's opening date. The report is stored as JSON, `{statements: [{accountId, ..., sections: {Section: [{_tag, attributes}]}}]}`; `ibkr_row` holds every row and the other `ibkr_` tables the main sections. The token never reaches the bucket, the logs or the issues.
 
 ### KNMI
 

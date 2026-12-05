@@ -30,7 +30,7 @@ use crate::freshness::{self, Freshness};
 use crate::github::GitHub;
 use crate::monitor::{self, Cron, Routine};
 use crate::raw::Raw;
-use crate::sources::{self, DegiroLogin};
+use crate::sources::{self, DegiroLogin, IbkrFlex};
 use crate::storage::File;
 use crate::store::Store;
 use crate::tri;
@@ -127,6 +127,8 @@ pub(crate) struct Config {
     pub ha_url: Option<String>,
     /// Home as (lat, lon), for data asked for at a point.
     pub home: Option<(f64, f64)>,
+    /// The Interactive Brokers Flex Web Service query and token. Without them the source is off.
+    pub ibkr: Option<IbkrFlex>,
     /// Kindle Whispersync host.
     pub kindle_api_url: String,
     /// Kindle annotation (sidecar) host.
@@ -645,6 +647,7 @@ impl Env {
                 .get("HA_URL")
                 .map(|url| url.trim_end_matches('/').to_owned()),
             home: self.parsed("HOME_LAT").zip(self.parsed("HOME_LON")),
+            ibkr: self.ibkr(),
             kindle_api_url: "https://api.amazon.com".into(),
             kindle_cde_url: "https://cde-ta-g7g.amazon.com".into(),
             kindle_todo_url: "https://todo-ta-g7g.amazon.com".into(),
@@ -693,6 +696,14 @@ impl Env {
             youtube_api_url: "https://www.googleapis.com/youtube/v3".into(),
             zwemwater_url: "https://www.zwemwater.nl/".into(),
         };
+        self.assemble(cfg, github, http)
+    }
+
+    /// The shared state around `cfg`: check-ins, the raw store, the routine and the state file.
+    ///
+    /// # Errors
+    /// The raw store's settings are wrong, or the state file cannot be read.
+    fn assemble(&self, cfg: Config, github: GitHub, http: Client) -> Result<App> {
         Ok(App {
             cfg,
             cron: self.cron(),
@@ -759,6 +770,20 @@ impl Env {
             http,
             repo: tri!(self.required("GITHUB_REPO")),
             token: self.get("GITHUB_TOKEN").unwrap_or_default(),
+        })
+    }
+
+    /// The IBKR Flex Web Service settings, or `None` without both a query id and a token.
+    fn ibkr(&self) -> Option<IbkrFlex> {
+        let query = self.get("IBKR_FLEX_QUERY_ID");
+        let token = self.get("IBKR_FLEX_TOKEN");
+        query.zip(token).map(|(id, secret)| IbkrFlex {
+            query: id,
+            token: secret,
+            url: self.url(
+                "IBKR_FLEX_URL",
+                "https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService",
+            ),
         })
     }
 

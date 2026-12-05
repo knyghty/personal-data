@@ -76,7 +76,7 @@ mcp = MCPServer(
     "personal-data",
     instructions=(
         "The user's personal data: Withings (body, sleep, heart, activity), Apple Health, Home Assistant, weather "
-        "and air quality, bunq and ING banking, the mortgage, tax returns and other documents (full text in "
+        "and air quality, bunq and ING banking, DEGIRO and Interactive Brokers investments, the mortgage, tax returns and other documents (full text in "
         "document_page), Albert Heijn receipts, Steam and GitHub activity. Call `tables` first to see what exists, then "
         "`query` with DuckDB SQL. Timestamps are TIMESTAMPTZ in UTC; the user lives in Europe/Amsterdam, so use "
         "AT TIME ZONE 'Europe/Amsterdam' for local days and hours. Aggregate in SQL rather than fetching raw rows. "

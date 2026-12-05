@@ -154,6 +154,7 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         ha_token: None,
         ha_url: None,
         home: None,
+        ibkr: None,
         kindle_api_url: "http://localhost".into(),
         kindle_cde_url: "http://localhost".into(),
         kindle_todo_url: "http://localhost".into(),
@@ -211,14 +212,23 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         http: http.clone(),
         job_lock: AsyncMutex::new(()),
         raw: fake_raw(github_api, http.clone()),
-        routine: Routine {
-            http,
-            token: Some("routine-token".into()),
-            url: Some(format!("{github_api}/routines/trig_test/fire")),
-        },
+        routine: fake_routine(http, github_api),
         store: Store::from(dir.join("state.json")),
         tasks: TaskTracker::new(),
     })
+}
+
+/// The fixer routine's trigger on the fake server at `api`.
+#[expect(
+    clippy::single_call_fn,
+    reason = "split out of `app_with`, which is over `too_many_lines` otherwise"
+)]
+fn fake_routine(http: reqwest::Client, api: &str) -> Routine {
+    Routine {
+        http,
+        token: Some("routine-token".into()),
+        url: Some(format!("{api}/routines/trig_test/fire")),
+    }
 }
 
 /// The fake bucket, path style under `/bucket`, and the query server's ingest route.
