@@ -21,7 +21,7 @@ pub(crate) const JOB: &str = "freshness";
 
 /// Each checked source with the longest quiet spell that is still normal, in hours. Hourly sources get a few runs of
 /// slack; daily ones two days, since the daily job runs about every 24 hours.
-const LIMITS: [(&str, i64); 13] = [
+const LIMITS: [(&str, i64); 14] = [
     ("withings", 36),
     ("screen_time", 24),
     ("network", 3),
@@ -35,6 +35,7 @@ const LIMITS: [(&str, i64); 13] = [
     ("knmi_radar", 3),
     ("earthquakes", 48),
     ("offers", 48),
+    ("ibkr", 48),
 ];
 
 /// Store key prefix of each source's last stored file time.

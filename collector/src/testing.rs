@@ -153,6 +153,7 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         ha_token: None,
         ha_url: None,
         home: None,
+        ibkr: None,
         kindle_api_url: "http://localhost".into(),
         kindle_cde_url: "http://localhost".into(),
         kindle_todo_url: "http://localhost".into(),
