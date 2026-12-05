@@ -696,6 +696,14 @@ impl Env {
             youtube_api_url: "https://www.googleapis.com/youtube/v3".into(),
             zwemwater_url: "https://www.zwemwater.nl/".into(),
         };
+        self.assemble(cfg, github, http)
+    }
+
+    /// The shared state around `cfg`: check-ins, the raw store, the routine and the state file.
+    ///
+    /// # Errors
+    /// The raw store's settings are wrong, or the state file cannot be read.
+    fn assemble(&self, cfg: Config, github: GitHub, http: Client) -> Result<App> {
         Ok(App {
             cfg,
             cron: self.cron(),
