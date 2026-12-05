@@ -10,6 +10,7 @@ pub mod degiro;
 pub(super) mod documents;
 pub(super) mod earthquakes;
 pub(super) mod enable_banking;
+pub(super) mod fly;
 pub(super) mod github_activity;
 pub(super) mod gmail;
 pub(super) mod google;
@@ -111,5 +112,6 @@ pub(crate) fn all() -> Vec<Box<dyn Source>> {
         Box::new(enable_banking::ING),
         Box::new(offers::Offers),
         Box::new(query_server::QueryServer),
+        Box::new(fly::Fly),
     ]
 }

@@ -16,8 +16,9 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 
 With SENTRY_DSN set, tool calls, builds and each wake are traced in Sentry; see telemetry.py.
 
-The process exits after IDLE_SECONDS without requests or builds, which stops the machine; the next request
-starts it again.
+The process exits after IDLE_SECONDS without a person's requests (MCP tool calls, web pages) or builds, which stops
+the machine; the next request starts it again. Machine traffic (ingest, status, /sql, health) keeps it up only
+MACHINE_IDLE_SECONDS, so the hourly ingest wake ends soon after its build.
 """
 
 import time
@@ -60,6 +61,9 @@ ROOT = sync.ROOT
 REPO = os.environ.get("GITHUB_REPO", "knyghty/personal-data")
 BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 IDLE_SECONDS = int(os.environ.get("IDLE_SECONDS", "300"))
+# Idle time after requests from other machines: the collector's hourly ingest and status check, Home Assistant's /sql
+# poll. Each hourly wake used to stay up IDLE_SECONDS after its build, about half the machine's daily uptime.
+MACHINE_IDLE_SECONDS = int(os.environ.get("MACHINE_IDLE_SECONDS", "30"))
 RECONCILE_SECONDS = 24 * 3600
 BUILD_TIMEOUT = int(os.environ.get("BUILD_TIMEOUT", "3600"))
 BUILT = os.path.join(ROOT, ".built")  # its mtime is when a build last succeeded
@@ -204,9 +208,11 @@ last_exit: int | None = None
 pending: set[str] = set()
 pending_lock = threading.Lock()
 work = threading.Event()
-last_request = time.monotonic()
-last_path = "none"
 started = time.monotonic()
+# A start counts as machine activity: a person's first tool call or page view then counts in full.
+last_request = started - IDLE_SECONDS  # a person's last request: an MCP tool call or a web page
+last_machine = started  # the last request from another machine, or the start
+last_path = "none"
 
 
 def fetch_sql() -> None:
@@ -418,6 +424,7 @@ async def status(request: Request) -> JSONResponse:
             "busy": busy(),
             "last_request": last_path,
             "idle_seconds": round(now - last_request),
+            "machine_idle_seconds": round(now - last_machine),
         }
     )
 
@@ -433,6 +440,8 @@ async def ingest(request: Request) -> Response:
     return PlainTextResponse("queued\n", status_code=202)
 
 
+# Paths other machines call. Their requests keep the server up for MACHINE_IDLE_SECONDS, not IDLE_SECONDS.
+MACHINE_PATHS = {f"/{TOKEN}/ingest", f"/{TOKEN}/status", f"/{TOKEN}/rebuild", "/sql", "/health"}
 MCP_METHOD = re.compile(rb'"method"\s*:\s*"([^"]+)"')
 
 
@@ -440,18 +449,23 @@ class Activity:
     """Remember when the last request came in, for the idle exit.
 
     On the MCP endpoint only tool calls count: connected clients ping and list tools all day, which would keep the
-    machine running for nothing.
+    machine running for nothing. Requests from other machines (MACHINE_PATHS) count only for MACHINE_IDLE_SECONDS.
     """
 
     def __init__(self, app) -> None:
         self.app = app
 
     async def __call__(self, scope, receive, send) -> None:
-        global last_request, last_path
+        global last_request, last_machine, last_path
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         name = f"{scope['method']} {scope['path'].replace(TOKEN, '<token>')}"
+        if scope["path"] in MACHINE_PATHS:
+            last_machine, last_path = time.monotonic(), name
+            await self.app(scope, receive, send)
+            last_machine = time.monotonic()
+            return
         if not scope["path"].endswith("/mcp"):
             last_request, last_path = time.monotonic(), name
             await self.app(scope, receive, send)
@@ -475,6 +489,12 @@ class Activity:
             last_request = time.monotonic()
 
 
+def idle() -> bool:
+    """Whether nobody has asked for anything for IDLE_SECONDS and no machine for MACHINE_IDLE_SECONDS."""
+    now = time.monotonic()
+    return now - last_request > IDLE_SECONDS and now - last_machine > MACHINE_IDLE_SECONDS
+
+
 server: uvicorn.Server | None = None
 
 
@@ -483,7 +503,7 @@ def watchdog() -> None:
     awake = time.monotonic()
     while True:
         time.sleep(15)
-        if server and not busy() and time.monotonic() - last_request > IDLE_SECONDS:
+        if server and not busy() and idle():
             print("idle, exiting", file=sys.stderr, flush=True)
             server.should_exit = True
             return

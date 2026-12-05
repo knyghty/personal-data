@@ -613,6 +613,16 @@ The `ing` source reads the ING current account the mortgage is paid from through
 
 Later runs pull the balances and the last seven days of transactions at most every six hours, as PSD2 allows four unattended reads a day. Replies are stored verbatim: `session`, `balances/<time>-<account>.json` and `transactions/<time>-<account>-p<page>.json`. Consent lasts as long as ING allows, at most 180 days. From a week before it ends the hourly job fails, which raises the usual alert: open `/ing/auth` again.
 
+### Fly usage
+
+The `fly` source records what the pipeline's own Fly machines cost. Each hourly run stores, for the six whole hours before it, which minutes each machine of `FLY_APPS` (default: the collector and the query server) was up, from Fly's managed Prometheus (`fly_instance_up`), with each app's machine sizes and volumes from the Machines API: `raw/fly/usage/<time>.json`. The query server builds `fly_machine_hour`, `fly_volume_day` and `fly_cost_day` from it, with costs at Fly's list prices. It needs a read-only token for the organization:
+
+```sh
+fly secrets set -a glimmering-voice-610 FLY_METRICS_TOKEN="$(fly tokens create readonly personal)"
+```
+
+Without the token the source does nothing. `FLY_ORG` changes the organization (default `personal`).
+
 ### Monitoring
 
 Sentry's free plan covers this: 5k errors a month, one cron monitor and email alerts.

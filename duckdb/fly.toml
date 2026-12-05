@@ -19,8 +19,10 @@ kill_timeout = "300s"
   # incrementally and dns_query kept one push per window. The rest of the 2 GB went to apple_sample's window over
   # every Apple Health row, now an aggregate that spills to disk (temp files under RAW_ROOT/.tmp).
   DUCKDB_BUILD_MEMORY_LIMIT = "1GB"
-  # Idle this long, the server exits and the machine stops. It is woken about once an hour by the collector's run.
+  # Idle this long after a person's last tool call or page view, the server exits and the machine stops. After the
+  # collector's hourly ingest, Home Assistant's poll and other machine requests it waits MACHINE_IDLE_SECONDS.
   IDLE_SECONDS = "180"
+  MACHINE_IDLE_SECONDS = "30"
   # SENTRY_DSN (a secret) turns on traces; see telemetry.py. This hides the SDK's setup hint in the log.
   SENTRY_AGENT_HINTS = "0"
 

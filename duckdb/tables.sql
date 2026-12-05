@@ -2761,6 +2761,77 @@ FROM expected e LEFT JOIN paid p ON date_trunc('month', e.month) = p.month
 WHERE e.month <= current_date
 ORDER BY e.month;
 
+-- Fly.io ----------------------------------------------------------------------------
+-- The pipeline's own Fly machines and volumes: which minutes each machine was up (Prometheus fly_instance_up, the
+-- hours before each hourly run, so files overlap), with machine sizes and volumes from the Machines API at each run.
+-- Costs are estimates from Fly's list prices (fly.io/pricing, December 2026, Ashburn; other regions such as ams can be
+-- a few percent dearer): RAM $5 per GB per 30 days; a shared vCPU $0.00113 an hour, a performance vCPU $0.0319 (so
+-- shared-cpu-1x 512 MB $0.0046/h, performance-1x 4 GB $0.0597/h); volumes $0.15 per GB per 30 days, charged while they
+-- exist. Stopped machines' root filesystems ($0.15 per GB per 30 days of image) are left out: cents a month.
+CREATE OR REPLACE TABLE fly_machine_hour AS
+WITH f AS (
+  SELECT fetched_at::TIMESTAMPTZ AS fetched_at, up, apps
+  FROM read_json('raw/fly/usage/**/*.json', columns = {fetched_at: 'VARCHAR', up: 'JSON', apps: 'JSON'})
+), series AS (
+  SELECT unnest(from_json(up -> '$.data.result',
+                          '[{"metric": {"app": "VARCHAR", "instance": "VARCHAR"}, "values": ["JSON"]}]')) AS s
+  FROM f
+), minute AS (
+  -- A point at t covers the minute before t.
+  SELECT s.metric.app AS app, s.metric.instance AS machine_id,
+         to_timestamp((v ->> 0)::DOUBLE - 60) AS minute, max((v ->> 1)::DOUBLE) AS up
+  FROM series, unnest(s."values") AS u(v)
+  GROUP BY ALL
+), hour AS (
+  SELECT app, machine_id, date_trunc('hour', minute) AS hour, count(*) FILTER (WHERE up >= 1) AS up_minutes
+  FROM minute GROUP BY ALL
+), machine AS (
+  SELECT fetched_at, a.app,
+         unnest(from_json(a.machines, '[{"id": "VARCHAR", "name": "VARCHAR", "region": "VARCHAR",
+                "config": {"guest": {"cpu_kind": "VARCHAR", "cpus": "INTEGER", "memory_mb": "INTEGER"},
+                           "schedule": "VARCHAR", "metadata": {"fly_process_group": "VARCHAR"}}}]')) AS m
+  FROM f, unnest(from_json(apps, '[{"app": "VARCHAR", "machines": "JSON"}]')) AS t(a)
+), config AS (
+  SELECT fetched_at, app, m.id AS machine_id, m.name, m.region, m.config.guest.cpu_kind AS cpu_kind,
+         m.config.guest.cpus AS cpus, m.config.guest.memory_mb AS memory_mb, m.config.schedule AS schedule,
+         m.config.metadata.fly_process_group AS process_group
+  FROM machine
+)
+SELECT h.hour, h.app, h.machine_id, c.name, c.process_group, c.schedule, c.region, c.cpu_kind, c.cpus, c.memory_mb,
+       h.up_minutes,
+       h.up_minutes / 60 * (c.cpus * CASE c.cpu_kind WHEN 'performance' THEN 0.0319 ELSE 0.00113 END
+                            + c.memory_mb / 1024 * 5 / 720) AS usd
+FROM hour h
+-- The size the machine had at the first run after the hour, or its last known size.
+ASOF LEFT JOIN config c ON h.machine_id = c.machine_id AND h.hour + INTERVAL 1 HOUR <= c.fetched_at;
+
+CREATE OR REPLACE TABLE fly_volume_day AS
+WITH f AS (
+  SELECT fetched_at::TIMESTAMPTZ AS fetched_at, apps
+  FROM read_json('raw/fly/usage/**/*.json', columns = {fetched_at: 'VARCHAR', apps: 'JSON'})
+), v AS (
+  SELECT fetched_at, a.app,
+         unnest(from_json(a.volumes, '[{"id": "VARCHAR", "name": "VARCHAR", "size_gb": "INTEGER",
+                                        "attached_machine_id": "VARCHAR"}]')) AS v
+  FROM f, unnest(from_json(apps, '[{"app": "VARCHAR", "volumes": "JSON"}]')) AS t(a)
+)
+SELECT (fetched_at AT TIME ZONE 'UTC')::DATE AS day, app, v.id AS volume_id, arg_max(v.name, fetched_at) AS name,
+       arg_max(v.attached_machine_id, fetched_at) AS machine_id, max(v.size_gb) AS size_gb,
+       max(v.size_gb) * 0.15 / 30 AS usd
+FROM v GROUP BY ALL;
+
+CREATE OR REPLACE TABLE fly_cost_day AS
+WITH m AS (
+  SELECT (hour AT TIME ZONE 'UTC')::DATE AS day, app, sum(up_minutes) / 60 AS machine_hours, sum(usd) AS machine_usd
+  FROM fly_machine_hour GROUP BY ALL
+), v AS (
+  SELECT day, app, sum(size_gb) AS volume_gb, sum(usd) AS volume_usd FROM fly_volume_day GROUP BY ALL
+)
+SELECT day, app, coalesce(m.machine_hours, 0) AS machine_hours, coalesce(m.machine_usd, 0) AS machine_usd,
+       v.volume_gb, coalesce(v.volume_usd, 0) AS volume_usd,
+       coalesce(m.machine_usd, 0) + coalesce(v.volume_usd, 0) AS usd
+FROM m FULL JOIN v USING (day, app);
+
 -- Descriptions --------------------------------------------------------------------
 -- The MCP server's `tables` tool shows these, so they are the documentation Claude sees.
 
@@ -2943,3 +3014,6 @@ COMMENT ON TABLE moneybird_contact IS 'Customers and suppliers in Moneybird, new
 COMMENT ON TABLE day IS 'One row per Amsterdam calendar day since 2019 with that day''s totals from every source, for correlations and dashboards: the night that ended that morning (asleep_h, bedtime_h, wake_h, sleep_efficiency from sleep_night), weight_kg (Withings scale, else Apple Health) and fat_pct, Apple Health activity (steps, walk_km, cycle_km, exercise_min, daylight_min, active_kcal, floors, resting_hr, hrv_ms, vo2_max), workouts with workout_min and workout_types, State of Mind (mood_valence -1 to 1, mood_entries), food logged (food_kcal, protein_g, carbs_g, fat_g, caffeine_mg), screen time in hours per device class (mac_h, iphone_h, ipad_h; uncapped intervals only, Watch face excluded), youtube_videos watched, steam_min, switch_min (Nintendo Switch, from November 2026), podcast_min and music_min, commits, claude_sessions and claude_prompts, card spending (card_purchases, spent_eur, groceries_eur, eating_out_eur), photos taken, away and abroad with trip_id and places from away_day and trip, KNMI Schiphol weather (temp_mean_c, temp_min_c, temp_max_c, rain_mm, sunshine_h, wind_mean_ms), home_rain_mm from the KNMI grid at home, and Luchtmeetnet pm25 and no2 at Stadhouderskade. A null means that source has nothing for the day, not zero: each source starts on its own date (sleep and activity 2024, screen time and Claude Code October 2026, money and weather 2019). Start here for any question that relates two things per day; drill into the source tables for detail.';
 COMMENT ON TABLE away_day IS 'Days the owner was away from Amsterdam, one row per day with evidence: signals is the list of sources that placed him away (photo, workout, phone and weather are GPS over 40 km from home; card is an in-person card purchase outside the Amsterdam area or in a foreign currency; photo_tz is a time zone Apple Photos recorded other than Amsterdam''s; commit is a git author offset that differs from Amsterdam''s at the time), evidence the number of such records, places the merchant cities and zone names seen, currencies the foreign ones, lat and lon the median GPS position and max_km the farthest. abroad is true when any signal points outside the Netherlands (GPS outside the Dutch bounding box, a foreign currency, zone or offset); false means a day trip or stay elsewhere in the Netherlands. Online purchases are excluded by entry mode, so merchant cities such as Cork or Luxembourg do not appear. A day without any signal is not here even if he was away; a commit from a machine set to the wrong zone can mark a day abroad by mistake.';
 COMMENT ON TABLE trip IS 'Trips built from away_day: consecutive away days, allowing up to two days in between without evidence, with start_day, end_day, days, days_with_evidence, abroad (any day abroad), places, currencies, signals, the median lat and lon, max_km, spent_eur (card purchases on those days) and photos taken. A one-day trip with abroad false is usually a day trip inside the Netherlands. Use trip_id to join day. Covers 2012 on for photos and 2019 on for card purchases; the collector''s own location data starts in October 2026.';
+COMMENT ON TABLE fly_machine_hour IS 'Uptime and estimated cost of the personal-data pipeline''s own Fly.io machines per UTC hour: app glimmering-voice-610 is the collector (process_group app; the machine with schedule hourly and no process group is its hourly trigger), dawn-meadowbrook-804 the query server behind this connector. up_minutes is how many minutes of the hour the machine ran (from Fly''s Prometheus fly_instance_up), cpu_kind, cpus and memory_mb its size then, usd the estimated cost at Fly''s list prices (see fly_cost_day). Hours a machine was stopped throughout are missing. From December 2026.';
+COMMENT ON TABLE fly_volume_day IS 'The pipeline''s Fly.io volumes per UTC day they were seen: size_gb provisioned (Fly charges the provisioned size, not what is used) and usd at $0.15 per GB per 30 days.';
+COMMENT ON TABLE fly_cost_day IS 'Estimated Fly.io cost of the personal-data pipeline per UTC day and app: machine_hours and machine_usd from fly_machine_hour, volume_gb and volume_usd from fly_volume_day, usd the sum. Estimates at Fly''s Ashburn list prices (Amsterdam can be a few percent dearer), without stopped machines'' root filesystems (cents a month), Tigris storage or bandwidth; Fly''s invoice is the truth. For a month: sum(usd) over its days, or avg(usd) * 30 for a projection.';
