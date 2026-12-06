@@ -239,12 +239,14 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    /// Whether the failure makes `/admin/run` answer 500, which turns the deploy's smoke run red. Stale data and a
-    /// phone that stopped pushing are escalated like any failure, but no deploy or code change can fix them, so
-    /// they do not fail the run.
+    /// Whether the failure makes `/admin/run` answer 500, which turns the deploy's smoke run red. Stale data, a
+    /// phone that stopped pushing and IBKR settings only the owner can change are escalated like any failure, but no
+    /// deploy or code change can fix them, so they do not fail the run.
     #[expect(clippy::single_call_fn, reason = "tested on its own")]
     pub(crate) fn fails_run(&self) -> bool {
-        self.job != freshness::JOB && !self.error.starts_with("no push from ")
+        self.job != freshness::JOB
+            && !self.error.starts_with("no push from ")
+            && !sources::ibkr::owner_must_fix(&self.error)
     }
 }
 

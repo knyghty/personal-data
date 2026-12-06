@@ -312,5 +312,17 @@ fn device_and_stale_failures_do_not_fail_the_run() -> Result<()> {
         !failure("freshness", "no new files for 72 hours").fails_run(),
         "stale data"
     );
+    ensure!(
+        !failure(
+            "hourly",
+            "ibkr SendRequest: 1003 Statement is not available"
+        )
+        .fails_run(),
+        "IBKR settings only the owner can change"
+    );
+    ensure!(
+        failure("hourly", "ibkr SendRequest: 1020 Invalid request").fails_run(),
+        "a request the code got wrong"
+    );
     Ok(())
 }
