@@ -11,7 +11,9 @@
 //! the query server reads it with its JSON functions. A section that is a single element, like
 //! `AccountInformation`, is a list of that one row.
 //!
-//! The first run fetches the last `WINDOW_DAYS`, then backfills a few windows a run back to the account's opening
+//! The first run probes the last `PROBE_DAYS` to learn the accounts' opening dates, since IBKR answers 1003 for a
+//! window that starts before an account opened. It then fetches the last `WINDOW_DAYS` (from the newest opening date at
+//! the earliest), then backfills a few windows a run back to the account's opening
 //! date (`AccountInformation/@dateOpened`). Later runs fetch again from a week before the last
 //! run up to yesterday, since IBKR corrects recent days. The token never reaches the bucket, the logs or Sentry:
 //! stored requests name the window only, and errors drop the URL.
@@ -40,7 +42,7 @@ use crate::storage::{self, File};
 use crate::tri;
 
 /// Store key of the date before which the backfill continues, present while it is unfinished.
-const BACKFILL_KEY: &str = "ibkr/backfill_before";
+const BACKFILL_KEY: &str = "ibkr/v2/backfill_before";
 /// Backfill windows per run, so a long history fills over a few days without long runs.
 const BACKFILL_PER_RUN: usize = if cfg!(test) { 2 } else { 8 };
 /// The earliest date the backfill reaches when the account's opening date is unknown.
@@ -50,9 +52,11 @@ const EARLIEST: NaiveDate = match NaiveDate::from_ymd_opt(2000, 1, 1) {
     None => NaiveDate::MIN,
 };
 /// Store key of the first day the next run fetches.
-const NEXT_KEY: &str = "ibkr/next_from";
+const NEXT_KEY: &str = "ibkr/v2/next_from";
 /// Days fetched again each run, since IBKR books and corrects the last days late.
 const OVERLAP_DAYS: u64 = 7;
+/// Days of the first run's probe window, ending yesterday.
+const PROBE_DAYS: u64 = 7;
 /// Pause before each request: the limit is one a second and ten a minute per token.
 const PACE_MS: u64 = if cfg!(test) { 0 } else { 6500 };
 /// Attempts per call while IBKR says to try again shortly.
@@ -254,52 +258,19 @@ impl Source for Ibkr {
             info!("ibkr: not configured, skipping");
             return Ok(());
         };
-        let api = Api { app, flex };
-        let now = Utc::now();
-        let end = tri!(now.date_naive().pred_opt().context("yesterday"));
-        let stored: Option<NaiveDate> = app.store.get(NEXT_KEY);
-        let from = match stored {
-            Some(next) => next.min(end),
-            None => tri!(window_start(end)),
-        };
-        let mut run = Run {
-            api,
-            files: Vec::new(),
-            forward_done: false,
-            now,
-            opened: None,
-        };
-        let mut result = run.forward(from, end).await;
-        let mut backfill: Option<NaiveDate> = if stored.is_none() {
-            Some(from)
-        } else {
-            app.store.get(BACKFILL_KEY)
-        };
-        if result.is_ok() {
-            result = run.backfill(&mut backfill).await;
-        }
-        let message = format!("ibkr: daily ({} reports)", run.files.len());
-        drop(tri!(app.save(&run.files, &message).await));
-        if stored.is_none() && run.files.is_empty() && result.is_err() {
-            // Nothing fetched on the first run: start over next time.
-            return result;
-        }
-        if run.forward_done {
-            let next = tri!(
-                end.checked_sub_days(Days::new(OVERLAP_DAYS))
-                    .context("next window")
-            );
-            tri!(app.store.set(NEXT_KEY, &next));
-        }
-        match backfill {
-            Some(before) => tri!(app.store.set(BACKFILL_KEY, &before)),
-            None => tri!(app.store.remove(BACKFILL_KEY)),
-        }
-        result
+        pull(app, flex).await
     }
 
-    async fn hourly(&self, _app: &App) -> Result<()> {
-        Ok(())
+    /// Until the first pull succeeds, try it every hour rather than wait a day: a daily job that ran before the token
+    /// was set counts as done.
+    async fn hourly(&self, app: &App) -> Result<()> {
+        let Some(flex) = app.cfg.ibkr.as_ref() else {
+            return Ok(());
+        };
+        if app.store.get::<NaiveDate>(NEXT_KEY).is_some() {
+            return Ok(());
+        }
+        pull(app, flex).await
     }
 
     fn name(&self) -> &'static str {
@@ -330,9 +301,13 @@ struct Run<'app> {
     files: Vec<File>,
     /// Whether every forward window was fetched.
     forward_done: bool,
+    /// The first day the forward windows started from.
+    forward_from: Option<NaiveDate>,
+    /// The newest opening date among the accounts, once a report named it.
+    newest_opened: Option<NaiveDate>,
     /// When the run started; the files are stamped with it.
     now: DateTime<Utc>,
-    /// The account's opening date, once a report named it.
+    /// The oldest opening date among the accounts, once a report named it.
     opened: Option<NaiveDate>,
 }
 
@@ -350,21 +325,30 @@ impl Run<'_> {
                 return Ok(());
             };
             let from = tri!(window_start(to)).max(floor);
-            let found = tri!(self.fetch(from, to).await);
+            let Some(found) = tri!(self.fetch(from, to).await) else {
+                // IBKR has nothing that far back for at least one account: stop there.
+                info!("ibkr: backfill ends at {to}, no statement for {from} to {to}");
+                *before = None;
+                return Ok(());
+            };
             // Without an opening date, the first window with nothing in it ends the backfill.
             *before = (found || self.opened.is_some()).then_some(from);
         }
         Ok(())
     }
 
-    /// Fetch and keep the report from `from` to `to`; whether it held any rows.
-    async fn fetch(&mut self, from: NaiveDate, to: NaiveDate) -> Result<bool> {
+    /// Fetch and keep the report from `from` to `to`; whether it held any rows, or `None` when IBKR has no
+    /// statement for the window.
+    async fn fetch(&mut self, from: NaiveDate, to: NaiveDate) -> Result<Option<bool>> {
         let Some(report) = tri!(self.api.statement(from, to).await) else {
-            info!("ibkr: no statement for {from} to {to}");
-            return Ok(false);
+            return Ok(None);
         };
+        let dates = opening_dates(&report);
         if self.opened.is_none() {
-            self.opened = opened(&report);
+            self.opened = dates.iter().min().copied();
+        }
+        if self.newest_opened.is_none() {
+            self.newest_opened = dates.iter().max().copied();
         }
         let found = has_rows(&report);
         let body = tri!(serde_json::to_string(&report));
@@ -378,11 +362,12 @@ impl Run<'_> {
             path: storage::path(SOURCE, "statement", self.now, Some(&suffix), "json"),
             content: tri!(storage::envelope(self.now, request, &body)),
         });
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Fetch `from` to `to` in windows of at most `WINDOW_DAYS`, oldest first.
     async fn forward(&mut self, from: NaiveDate, to: NaiveDate) -> Result<()> {
+        self.forward_from = Some(from);
         let mut start = from;
         while start <= to {
             let end = tri!(
@@ -391,11 +376,37 @@ impl Run<'_> {
                     .context("window end")
             )
             .min(to);
-            let _: bool = tri!(self.fetch(start, end).await);
+            if tri!(self.fetch(start, end).await).is_none() {
+                bail!(failure(
+                    "SendRequest",
+                    UNAVAILABLE,
+                    &format!("Statement is not available for {start} to {end}")
+                ));
+            }
             start = tri!(end.succ_opt().context("next window"));
         }
         self.forward_done = true;
         Ok(())
+    }
+
+    /// The first run's start: fetch the last `PROBE_DAYS` to learn the opening dates, then start a full window back,
+    /// but not before the newest account opened.
+    async fn probe(&mut self, end: NaiveDate) -> Result<NaiveDate> {
+        let start = tri!(
+            end.checked_sub_days(Days::new(PROBE_DAYS.saturating_sub(1)))
+                .context("probe start")
+        );
+        if tri!(self.fetch(start, end).await).is_none() {
+            bail!(failure(
+                "SendRequest",
+                UNAVAILABLE,
+                &format!("Statement is not available even for {start} to {end}")
+            ));
+        }
+        let full = tri!(window_start(end));
+        Ok(self
+            .newest_opened
+            .map_or(full, |day| full.max(day).min(end)))
     }
 }
 
@@ -407,6 +418,9 @@ fn failure(endpoint: &str, code: &str, message: &str) -> String {
         }
         "1014" => ": check IBKR_FLEX_QUERY_ID against the query's id in the portal",
         "1010" => ": the query must be an Activity Flex Query",
+        "1003" => {
+            ": check the query's accounts and date settings in the portal, and that the token belongs to the same user"
+        }
         _ => "",
     };
     format!("ibkr {endpoint}: {code} {message}{hint}")
@@ -433,9 +447,9 @@ fn is_retry(code: &str) -> bool {
     RETRY_CODES.contains(&code)
 }
 
-/// The earliest opening date among the report's accounts.
+/// The opening dates of the report's accounts.
 #[expect(clippy::single_call_fn, reason = "kept apart for readability")]
-fn opened(report: &Value) -> Option<NaiveDate> {
+fn opening_dates(report: &Value) -> Vec<NaiveDate> {
     statements(report)
         .iter()
         .filter_map(|statement| statement.pointer("/sections/AccountInformation/0/dateOpened"))
@@ -446,7 +460,7 @@ fn opened(report: &Value) -> Option<NaiveDate> {
                 .or_else(|_| NaiveDate::parse_from_str(text, "%m/%d/%Y"))
                 .ok()
         })
-        .min()
+        .collect()
 }
 
 /// Parse an XML document into its root element.
@@ -515,6 +529,56 @@ fn parse(xml: &str) -> Result<Element> {
             return Ok(root);
         }
     }
+}
+
+/// One pull: the windows since the last, then a few backfill windows.
+async fn pull(app: &App, flex: &Flex) -> Result<()> {
+    let api = Api { app, flex };
+    let now = Utc::now();
+    let end = tri!(now.date_naive().pred_opt().context("yesterday"));
+    let stored: Option<NaiveDate> = app.store.get(NEXT_KEY);
+    let mut run = Run {
+        api,
+        files: Vec::new(),
+        forward_done: false,
+        forward_from: None,
+        newest_opened: None,
+        now,
+        opened: None,
+    };
+    let mut result = match stored {
+        Some(next) => run.forward(next.min(end), end).await,
+        None => match run.probe(end).await {
+            Ok(from) => run.forward(from, end).await,
+            Err(error) => Err(error),
+        },
+    };
+    let mut backfill: Option<NaiveDate> = if stored.is_none() {
+        run.forward_from
+    } else {
+        app.store.get(BACKFILL_KEY)
+    };
+    if result.is_ok() {
+        result = run.backfill(&mut backfill).await;
+    }
+    let message = format!("ibkr: daily ({} reports)", run.files.len());
+    drop(tri!(app.save(&run.files, &message).await));
+    if stored.is_none() && run.files.is_empty() && result.is_err() {
+        // Nothing fetched on the first run: start over next time.
+        return result;
+    }
+    if run.forward_done {
+        let next = tri!(
+            end.checked_sub_days(Days::new(OVERLAP_DAYS))
+                .context("next window")
+        );
+        tri!(app.store.set(NEXT_KEY, &next));
+    }
+    match backfill {
+        Some(before) => tri!(app.store.set(BACKFILL_KEY, &before)),
+        None => tri!(app.store.remove(BACKFILL_KEY)),
+    }
+    result
 }
 
 /// What a Flex Web Service reply says: a reference code, a failure, or the report as stored.
