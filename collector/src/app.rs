@@ -238,6 +238,16 @@ pub(crate) struct Failure {
     pub source: String,
 }
 
+impl Failure {
+    /// Whether the failure makes `/admin/run` answer 500, which turns the deploy's smoke run red. Stale data and a
+    /// phone that stopped pushing are escalated like any failure, but no deploy or code change can fix them, so
+    /// they do not fail the run.
+    #[expect(clippy::single_call_fn, reason = "tested on its own")]
+    pub(crate) fn fails_run(&self) -> bool {
+        self.job != freshness::JOB && !self.error.starts_with("no push from ")
+    }
+}
+
 /// What one run did, as the admin endpoint returns it.
 #[derive(Serialize)]
 pub(crate) struct Report {
@@ -416,12 +426,7 @@ impl App {
                         let force_daily = query.get("job").map(String::as_str) == Some("daily");
                         let report = app.run(force_daily).await;
                         drop(guard);
-                        // Stale data is escalated like a failed job but does not fail the run: the deploy's smoke
-                        // run would go red while the Mac is away.
-                        let failed = report
-                            .failures()
-                            .iter()
-                            .any(|failure| failure.job != freshness::JOB);
+                        let failed = report.failures().iter().any(Failure::fails_run);
                         let status = if failed {
                             StatusCode::INTERNAL_SERVER_ERROR
                         } else {
