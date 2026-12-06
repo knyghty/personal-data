@@ -809,17 +809,21 @@ CREATE OR REPLACE MACRO ibkr_ts(s) AS
 CREATE OR REPLACE MACRO ibkr_num(s) AS try_cast(nullif(s, '') AS DOUBLE);
 
 CREATE OR REPLACE TABLE ibkr_row AS
+-- json_each, not json_keys plus a lookup: a lateral join that carries each whole statement per section ran out of
+-- memory at 1 GB on 1.6 MB of reports.
 WITH f AS (
   SELECT filename, content::JSON AS j FROM read_text('raw/ibkr/statement/**/*.json')
 ), s AS (
   SELECT filename, (j->>'fetched_at')::TIMESTAMPTZ AS fetched_at, unnest(from_json(j->'response'->'statements', '["JSON"]')) AS st
   FROM f
-), k AS (
-  SELECT filename, fetched_at, st, unnest(json_keys(st->'sections')) AS section FROM s
+), e AS (
+  SELECT s.filename, s.fetched_at, st->>'accountId' AS account, st->>'fromDate' AS fd, st->>'toDate' AS td,
+         sec.key AS section, sec.value AS rows_json
+  FROM s, json_each(st->'sections') AS sec
 )
-SELECT st->>'accountId' AS account, section, r->>'_tag' AS tag, r AS j,
-       ibkr_date(st->>'fromDate') AS from_date, ibkr_date(st->>'toDate') AS to_date, fetched_at, filename
-FROM k, unnest(from_json(st->'sections'->section, '["JSON"]')) AS t(r);
+SELECT account, section, r->>'_tag' AS tag, r AS j,
+       ibkr_date(fd) AS from_date, ibkr_date(td) AS to_date, fetched_at, filename
+FROM e, unnest(from_json(rows_json, '["JSON"]')) AS t(r);
 
 CREATE OR REPLACE TABLE ibkr_account AS
 SELECT account, j->>'name' AS name, j->>'acctAlias' AS alias, j->>'currency' AS base_currency,
