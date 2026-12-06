@@ -35,8 +35,9 @@ const LOOKBACK_SECS: i64 = 14 * 24 * 3600;
 const PACE_MS: u64 = if cfg!(test) { 0 } else { 250 };
 /// Requests per hourly run, so a long history backfills over several runs.
 const PAGES_PER_RUN: u64 = if cfg!(test) { 3 } else { 50 };
-/// Extra attempts for 5xx replies and network errors.
-const RETRIES: u64 = 2;
+/// Extra attempts for 5xx replies, network errors and replies that are not JSON. The API's browser check answers about
+/// half of all requests, sometimes several in a row.
+const RETRIES: u64 = 5;
 /// Pause before the first retry, doubled for the second.
 const RETRY_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 2000 };
 /// Keys of the stored listens within the lookback, with their times.

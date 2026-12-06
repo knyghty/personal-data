@@ -285,6 +285,15 @@ async fn non_json_replies_are_retried() -> Result<()> {
         "the listen committed"
     );
 
+    // The API's browser check answers about half of all requests, several in a row at times.
+    let (streak, streak_recorded, streak_fake) = setup(vec![listen]).await;
+    lock(&streak_fake).garbled = 4;
+    tri!(ListenBrainz.hourly(&streak).await);
+    ensure!(
+        tri!(committed(&streak_recorded)) == [listen],
+        "the listen committed after a streak of non-JSON replies"
+    );
+
     let (broken, _broken_recorded, broken_fake) = setup(vec![listen]).await;
     lock(&broken_fake).garbled = usize::MAX;
     let Err(error) = ListenBrainz.hourly(&broken).await else {
