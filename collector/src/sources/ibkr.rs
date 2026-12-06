@@ -28,7 +28,7 @@ use core::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use axum::Router;
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Datelike as _, Days, NaiveDate, Utc, Weekday};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -59,6 +59,8 @@ const OVERLAP_DAYS: u64 = 7;
 const PROBE_DAYS: u64 = 7;
 /// Pause before each request: the limit is one a second and ten a minute per token.
 const PACE_MS: u64 = if cfg!(test) { 0 } else { 6500 };
+/// Weekdays a window's end steps back past while IBKR has no statement for it (market holidays).
+const HOLIDAY_STEPS: u32 = 3;
 /// Attempts per call while IBKR says to try again shortly.
 const POLLS: u32 = if cfg!(test) { 3 } else { 30 };
 /// Error codes that mean the report is not ready or IBKR is busy: try again shortly.
@@ -352,9 +354,34 @@ impl Run<'_> {
 
     /// Fetch and keep the report from `from` to `to`; whether it held any rows, or `None` when IBKR has no
     /// statement for the window.
-    async fn fetch(&mut self, from: NaiveDate, to: NaiveDate) -> Result<Option<bool>> {
-        let Some(report) = tri!(self.api.statement(from, to).await) else {
-            return Ok(None);
+    ///
+    /// IBKR makes statements for weekdays only and answers 1003 for a window that ends on a weekend or holiday, so the
+    /// window is narrowed to weekdays, and its end steps back a weekday at a time while IBKR has nothing.
+    async fn fetch(
+        &mut self,
+        window_from: NaiveDate,
+        window_to: NaiveDate,
+    ) -> Result<Option<bool>> {
+        let from = weekday_from(window_from);
+        let mut to = weekday_until(window_to);
+        if from > to {
+            // Only a weekend: nothing to ask for.
+            return Ok(Some(false));
+        }
+        let mut steps = 0_u32;
+        let report = loop {
+            if let Some(report) = tri!(self.api.statement(from, to).await) {
+                break report;
+            }
+            let earlier = to.pred_opt().map(weekday_until).filter(|day| *day >= from);
+            match earlier {
+                Some(day) if steps < HOLIDAY_STEPS => {
+                    steps = steps.saturating_add(1);
+                    info!("ibkr: no statement up to {to}, trying up to {day}");
+                    to = day;
+                }
+                _ => return Ok(None),
+            }
         };
         let dates = opening_dates(&report);
         if self.opened.is_none() {
@@ -655,6 +682,25 @@ fn statements(report: &Value) -> &[Value] {
         .get("statements")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// `day`, or the next weekday when it is a weekend day.
+#[expect(clippy::single_call_fn, reason = "kept apart for readability")]
+fn weekday_from(day: NaiveDate) -> NaiveDate {
+    match day.weekday() {
+        Weekday::Sat => day.checked_add_days(Days::new(2)).unwrap_or(day),
+        Weekday::Sun => day.succ_opt().unwrap_or(day),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri => day,
+    }
+}
+
+/// `day`, or the Friday before when it is a weekend day.
+fn weekday_until(day: NaiveDate) -> NaiveDate {
+    match day.weekday() {
+        Weekday::Sat => day.pred_opt().unwrap_or(day),
+        Weekday::Sun => day.checked_sub_days(Days::new(2)).unwrap_or(day),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri => day,
+    }
 }
 
 /// The first day of the longest window that ends on `end`.
