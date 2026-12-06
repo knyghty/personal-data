@@ -21,6 +21,8 @@ type Fake = Arc<Mutex<Seen>>;
 struct Seen {
     /// Answer every `SendRequest` with this error code instead.
     fail: Option<&'static str>,
+    /// A weekday without a statement, like a market holiday.
+    holiday: Option<NaiveDate>,
     /// `GetStatement` answers 1019 before each report until this many polls were made for it.
     not_ready: usize,
     /// The account's opening date.
@@ -83,6 +85,18 @@ fn error_xml(code: &str, message: &str) -> String {
     )
 }
 
+/// A window narrowed to weekdays, as the source asks for it.
+fn weekdays(window: (NaiveDate, NaiveDate)) -> (NaiveDate, NaiveDate) {
+    let (mut from, mut to) = window;
+    while matches!(from.weekday(), Weekday::Sat | Weekday::Sun) {
+        from = from.succ_opt().unwrap_or(from);
+    }
+    while matches!(to.weekday(), Weekday::Sat | Weekday::Sun) {
+        to = to.pred_opt().unwrap_or(to);
+    }
+    (from, to)
+}
+
 /// Take the queries the fake saw so far.
 #[expect(clippy::single_call_fn, reason = "kept apart for readability")]
 fn queries(fake: &Fake) -> Vec<HashMap<String, String>> {
@@ -118,7 +132,10 @@ async fn setup(state: Seen) -> (Arc<App>, testing::Shared, Fake) {
                 .to_owned();
         };
         // Like IBKR, no statement for a window that starts before the account opened.
-        if seen.opened.is_some_and(|day| from < day) {
+        if seen.opened.is_some_and(|day| from < day)
+            || seen.holiday == Some(to)
+            || matches!(to.weekday(), Weekday::Sat | Weekday::Sun)
+        {
             return error_xml("1003", "Statement is not available.");
         }
         seen.windows.push((from, to));
@@ -204,14 +221,15 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
     let first = tri!(window_start(yesterday));
     let second_end = tri!(first.pred_opt().context("day"));
     let second = tri!(window_start(second_end));
+    let expected = [
+        (probe, yesterday),
+        (first, yesterday),
+        (second, second_end),
+        (opened, tri!(second.pred_opt().context("day"))),
+    ]
+    .map(weekdays);
     ensure!(
-        windows
-            == [
-                (probe, yesterday),
-                (first, yesterday),
-                (second, second_end),
-                (opened, tri!(second.pred_opt().context("day"))),
-            ],
+        windows == expected,
         "a probe, a window, then two backfill windows down to the opening date: {windows:?}"
     );
     let sent = queries(&fake);
@@ -229,7 +247,7 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
             .context("overlap")
     );
     ensure!(
-        rerun == [(overlap, yesterday)],
+        rerun == [weekdays((overlap, yesterday))],
         "only the overlap: {rerun:?}"
     );
     ensure!(
@@ -241,7 +259,13 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
     ensure!(files.len() == 5, "five reports: {}", files.len());
     let newest = tri!(files.first().context("a file"));
     ensure!(
-        newest.pointer("/request/td") == Some(&json!(yesterday.format("%Y-%m-%d").to_string())),
+        newest.pointer("/request/td")
+            == Some(&json!(
+                weekdays((yesterday, yesterday))
+                    .1
+                    .format("%Y-%m-%d")
+                    .to_string()
+            )),
         "the window is in the request"
     );
     ensure!(
@@ -310,12 +334,37 @@ async fn starts_at_a_recent_opening() -> Result<()> {
             .context("probe")
     );
     ensure!(
-        windows == [(probe, yesterday), (opened, yesterday)],
+        windows == [(probe, yesterday), (opened, yesterday)].map(weekdays),
         "from the opening date: {windows:?}"
     );
     ensure!(
         app.store.get::<NaiveDate>(BACKFILL_KEY).is_none(),
         "nothing to backfill"
+    );
+    Ok(())
+}
+
+/// A window that ends on a holiday ends a weekday earlier.
+#[tokio::test]
+async fn steps_back_over_a_holiday() -> Result<()> {
+    let yesterday = tri!(Utc::now().date_naive().pred_opt().context("yesterday"));
+    let last = weekdays((yesterday, yesterday)).1;
+    let before = weekdays((last, tri!(last.pred_opt().context("day")))).1;
+    let (app, _recorded, fake) = setup(Seen {
+        holiday: Some(last),
+        ..Default::default()
+    })
+    .await;
+    tri!(Ibkr.daily(&app).await);
+    let windows = mem::take(&mut lock(&fake).windows);
+    let probe = tri!(
+        yesterday
+            .checked_sub_days(Days::new(PROBE_DAYS.saturating_sub(1)))
+            .context("probe")
+    );
+    ensure!(
+        windows.first() == Some(&(weekdays((probe, yesterday)).0, before)),
+        "the probe ends before the holiday: {windows:?}"
     );
     Ok(())
 }
