@@ -6,8 +6,8 @@ use std::fs;
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rand_core::OsRng;
-use rsa::RsaPrivateKey;
+use getrandom::SysRng;
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey as _;
 use rsa::pkcs1v15::VerifyingKey;
 use rsa::pkcs8::LineEnding;
@@ -61,7 +61,7 @@ async fn reads_the_real_library() -> Result<()> {
 /// Verify a signature header with the device's public key, over the lines the apps' library signs.
 #[test]
 fn signs_like_the_audible_library() -> Result<()> {
-    let key = tri!(RsaPrivateKey::new(&mut OsRng, 2048));
+    let key = tri!(PrivateKey::new(&mut SysRng, 2048));
     let pem = tri!(key.to_pkcs1_pem(LineEnding::LF));
     let device = tri!(Device::new("tok", &pem));
     let header = device.sign("/1.0/library?page=1");

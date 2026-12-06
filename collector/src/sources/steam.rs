@@ -354,7 +354,7 @@ fn file(
 
 /// The hex SHA-256 of `body`.
 fn sha(body: &str) -> String {
-    format!("{:x}", Sha256::digest(body))
+    hex::encode(Sha256::digest(body))
 }
 
 /// The first 300 characters of a reply, for errors.

@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{Duration, Months, Utc};
 use reqwest::StatusCode;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey as _;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{SignatureEncoding as _, Signer as _};
@@ -282,7 +282,7 @@ impl Device {
     /// Load the device's key from its PKCS#1 PEM.
     pub(super) fn new(adp_token: &str, device_private_key: &str) -> Result<Self> {
         let key = tri!(
-            RsaPrivateKey::from_pkcs1_pem(device_private_key).context("decode device_private_key")
+            PrivateKey::from_pkcs1_pem(device_private_key).context("decode device_private_key")
         );
         Ok(Self {
             adp_token: adp_token.to_owned(),

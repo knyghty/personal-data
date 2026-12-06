@@ -27,7 +27,7 @@ use axum::routing::get;
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use reqwest::Method;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey as _;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey as _;
@@ -443,8 +443,8 @@ impl Api {
         // Fly secrets are easiest set on one line: accept the PEM with literal \n for its line breaks.
         let pem = stored.replace("\\n", "\n");
         let key = tri!(
-            RsaPrivateKey::from_pkcs8_pem(&pem)
-                .or_else(|_pkcs8| RsaPrivateKey::from_pkcs1_pem(&pem))
+            PrivateKey::from_pkcs8_pem(&pem)
+                .or_else(|_pkcs8| PrivateKey::from_pkcs1_pem(&pem))
                 .context("ENABLE_BANKING_KEY is not an RSA private key in PEM")
         );
         let issued = Utc::now().timestamp();

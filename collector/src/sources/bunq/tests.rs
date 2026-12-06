@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey as _;
 use rsa::signature::Verifier as _;
@@ -261,7 +261,7 @@ fn verify(seen: &Seen, headers: &HeaderMap, body: &[u8]) -> bool {
     let Some(pem) = seen.client_public_key.as_deref() else {
         return false;
     };
-    let Ok(public) = RsaPublicKey::from_public_key_pem(pem) else {
+    let Ok(public) = PublicKey::from_public_key_pem(pem) else {
         return false;
     };
     let Ok(encoded) = BASE64_STANDARD.decode(header(headers, "x-bunq-client-signature")) else {

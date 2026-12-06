@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use flate2::read::GzDecoder;
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde_json::{Value, json};
 use sha2::Sha256;

@@ -20,7 +20,7 @@ use reqwest::Method;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
 use rsa::signature::{SignatureEncoding as _, Signer as _};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -295,7 +295,7 @@ impl Client<'_> {
     /// The installation for the current API key, created on first use or after a key rotation.
     async fn installation(&self) -> Result<Installation> {
         let digest = Sha256::digest(self.api_key.as_bytes());
-        let hash = format!("{digest:x}");
+        let hash = hex::encode(digest);
         if let Some(stored) = self
             .app
             .store
@@ -310,10 +310,10 @@ impl Client<'_> {
             );
         }
         let generated =
-            tri!(spawn_blocking(|| RsaPrivateKey::new(&mut rand_core::OsRng, KEY_BITS)).await);
+            tri!(spawn_blocking(|| PrivateKey::new(&mut getrandom::SysRng, KEY_BITS)).await);
         let private = tri!(generated.context("generate RSA key"));
         let public = tri!(
-            RsaPublicKey::from(&private)
+            PublicKey::from(&private)
                 .to_public_key_pem(LineEnding::LF)
                 .context("encode public key")
         );
@@ -551,7 +551,7 @@ impl Client<'_> {
         }
         let installation = tri!(self.installation().await);
         let private = tri!(
-            RsaPrivateKey::from_pkcs8_pem(&installation.private_key).context("decode private key")
+            PrivateKey::from_pkcs8_pem(&installation.private_key).context("decode private key")
         );
         let signer = SigningKey::<Sha256>::new(private);
         let body = tri!(serde_json::to_string(&json!({"secret": self.api_key})));
@@ -676,7 +676,7 @@ impl Client<'_> {
         filters.push(json!({"category": CATEGORY, "notification_target": target}));
         let installation = tri!(self.installation().await);
         let private = tri!(
-            RsaPrivateKey::from_pkcs8_pem(&installation.private_key).context("decode private key")
+            PrivateKey::from_pkcs8_pem(&installation.private_key).context("decode private key")
         );
         let signer = SigningKey::<Sha256>::new(private);
         let body = tri!(serde_json::to_string(
