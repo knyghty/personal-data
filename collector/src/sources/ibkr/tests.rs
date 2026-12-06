@@ -114,6 +114,10 @@ async fn setup(state: Seen) -> (Arc<App>, testing::Shared, Fake) {
         let (Some(from), Some(to)) = (param_date(&query, "fd"), param_date(&query, "td")) else {
             return error_xml("1020", "Invalid request.");
         };
+        // Like IBKR, no statement for a window that starts before the account opened.
+        if seen.opened.is_some_and(|day| from < day) {
+            return error_xml("1003", "Statement is not available.");
+        }
         seen.windows.push((from, to));
         format!(
             "<FlexStatementResponse timestamp=\"x\"><Status>Success</Status><ReferenceCode>{}</ReferenceCode>\
@@ -174,7 +178,7 @@ fn stored(recorded: &testing::Shared) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// The first run fetches the last year up to yesterday, then backfills to the opening date over later runs; later
+/// The first run probes the last week, fetches a window up to yesterday, then backfills to the opening date over later runs; later
 /// runs fetch again from a week back.
 #[tokio::test]
 async fn backfills_to_opening_then_overlaps() -> Result<()> {
@@ -189,20 +193,26 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
 
     tri!(Ibkr.daily(&app).await);
     let windows = mem::take(&mut lock(&fake).windows);
+    let probe = tri!(
+        yesterday
+            .checked_sub_days(Days::new(PROBE_DAYS.saturating_sub(1)))
+            .context("probe")
+    );
     let first = tri!(window_start(yesterday));
     let second_end = tri!(first.pred_opt().context("day"));
     let second = tri!(window_start(second_end));
     ensure!(
         windows
             == [
+                (probe, yesterday),
                 (first, yesterday),
                 (second, second_end),
                 (opened, tri!(second.pred_opt().context("day"))),
             ],
-        "a year, then two backfill windows down to the opening date: {windows:?}"
+        "a probe, a window, then two backfill windows down to the opening date: {windows:?}"
     );
     let sent = queries(&fake);
-    ensure!(sent.len() == 9, "each report polled twice: {}", sent.len());
+    ensure!(sent.len() == 12, "each report polled twice: {}", sent.len());
     ensure!(
         app.store.get::<NaiveDate>(BACKFILL_KEY) == Some(opened),
         "the backfill reached the opening date but has not checked past it"
@@ -225,7 +235,7 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
     );
 
     let files = tri!(stored(&recorded));
-    ensure!(files.len() == 4, "four reports: {}", files.len());
+    ensure!(files.len() == 5, "five reports: {}", files.len());
     let newest = tri!(files.first().context("a file"));
     ensure!(
         newest.pointer("/request/td") == Some(&json!(yesterday.format("%Y-%m-%d").to_string())),
@@ -249,7 +259,7 @@ async fn backfills_to_opening_then_overlaps() -> Result<()> {
     ensure!(!blobs.contains(TOKEN), "the token is not stored");
     ensure!(
         testing::lock(&recorded).commit_messages
-            == ["ibkr: daily (3 reports)", "ibkr: daily (1 reports)"],
+            == ["ibkr: daily (4 reports)", "ibkr: daily (1 reports)"],
         "one commit a run"
     );
     Ok(())
@@ -274,6 +284,70 @@ async fn expired_token_fails_with_a_hint() -> Result<()> {
     ensure!(
         app.store.get::<NaiveDate>(NEXT_KEY).is_none(),
         "starts over next run"
+    );
+    Ok(())
+}
+
+/// An account opened recently: the window starts at its opening date, where IBKR has statements, and there is
+/// nothing to backfill.
+#[tokio::test]
+async fn starts_at_a_recent_opening() -> Result<()> {
+    let yesterday = tri!(Utc::now().date_naive().pred_opt().context("yesterday"));
+    let opened = tri!(yesterday.checked_sub_days(Days::new(30)).context("opened"));
+    let (app, _recorded, fake) = setup(Seen {
+        opened: Some(opened),
+        ..Default::default()
+    })
+    .await;
+    tri!(Ibkr.daily(&app).await);
+    let windows = mem::take(&mut lock(&fake).windows);
+    let probe = tri!(
+        yesterday
+            .checked_sub_days(Days::new(PROBE_DAYS.saturating_sub(1)))
+            .context("probe")
+    );
+    ensure!(
+        windows == [(probe, yesterday), (opened, yesterday)],
+        "from the opening date: {windows:?}"
+    );
+    ensure!(
+        app.store.get::<NaiveDate>(BACKFILL_KEY).is_none(),
+        "nothing to backfill"
+    );
+    Ok(())
+}
+
+/// When IBKR has no statement even for the last week, the run fails with the code and keeps trying hourly; once a
+/// pull succeeded, the hourly job leaves it to the daily one.
+#[tokio::test]
+async fn unavailable_fails_and_hourly_retries() -> Result<()> {
+    let (app, recorded, fake) = setup(Seen {
+        fail: Some("1003"),
+        ..Default::default()
+    })
+    .await;
+    let Err(error) = Ibkr.hourly(&app).await else {
+        bail!("no statement fails the run");
+    };
+    let text = format!("{error:#}");
+    ensure!(text.contains("1003"), "the code: {text}");
+    ensure!(testing::lock(&recorded).blobs.is_empty(), "nothing stored");
+    ensure!(
+        app.store.get::<NaiveDate>(NEXT_KEY).is_none(),
+        "starts over next run"
+    );
+
+    lock(&fake).fail = None;
+    tri!(Ibkr.hourly(&app).await);
+    ensure!(
+        app.store.get::<NaiveDate>(NEXT_KEY).is_some(),
+        "the first pull happened hourly"
+    );
+    drop(mem::take(&mut lock(&fake).windows));
+    tri!(Ibkr.hourly(&app).await);
+    ensure!(
+        lock(&fake).windows.is_empty(),
+        "later hours leave it to the daily job"
     );
     Ok(())
 }
