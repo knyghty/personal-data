@@ -129,7 +129,8 @@ async fn a_repeated_failure_starts_the_fixer_once_and_every_failed_run_returns_5
                 .send()
                 .await
         );
-        ensure!(resp.status() == 500, "run {run} fails");
+        // The phone has to push again: escalated, but the run (and the deploy's smoke run) stays green.
+        ensure!(resp.status() == 200, "run {run} answers 200");
         let report: Value = tri!(resp.json().await);
         let err = report
             .pointer("/hourly/apple_health")
@@ -288,5 +289,28 @@ async fn a_ci_failure_starts_the_fixer_once_an_hour() -> Result<()> {
         "the payload is passed on"
     );
     drop(seen);
+    Ok(())
+}
+
+/// Only failures a deploy or a code change can fix make the run fail.
+#[test]
+fn device_and_stale_failures_do_not_fail_the_run() -> Result<()> {
+    let failure = |job: &str, error: &str| Failure {
+        error: error.to_owned(),
+        job: job.to_owned(),
+        source: "apple_health".to_owned(),
+    };
+    ensure!(
+        failure("hourly", "parse listens: expected value").fails_run(),
+        "a job error"
+    );
+    ensure!(
+        !failure("hourly", "no push from the phone's automation for 42 hours").fails_run(),
+        "a phone that stopped pushing"
+    );
+    ensure!(
+        !failure("freshness", "no new files for 72 hours").fails_run(),
+        "stale data"
+    );
     Ok(())
 }
