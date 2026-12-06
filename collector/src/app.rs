@@ -21,7 +21,7 @@ use futures_util::future::join_all;
 use reqwest::Client;
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument as _, error, info, info_span, warn};
@@ -257,6 +257,32 @@ impl App {
         Self::bearer(headers) == Some(self.cfg.admin_secret.as_str())
     }
 
+    /// The routes that start the fixer routine: Sentry alerts, and failed GitHub Actions runs.
+    #[expect(clippy::single_call_fn, reason = "keeps `router` short")]
+    fn alert_routes() -> Router<Arc<Self>> {
+        Router::new()
+            .route(
+                // Sentry alerts, from an internal integration's alert rule action.
+                "/sentry/alert",
+                post(
+                    async |State(app): State<Arc<Self>>, headers: HeaderMap, body: Bytes| {
+                        app.sentry_alert(&headers, &body)
+                    },
+                ),
+            )
+            .route(
+                // Failed GitHub Actions runs, from the ci-failure workflow.
+                "/admin/fixer",
+                post(
+                    async |State(app): State<Arc<Self>>,
+                           headers: HeaderMap,
+                           Json(alert): Json<FixerAlert>| {
+                        app.ci_failure(&headers, alert).await
+                    },
+                ),
+            )
+    }
+
     /// The bearer token of a request, if any.
     pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
         headers
@@ -264,6 +290,29 @@ impl App {
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.strip_prefix("Bearer "))
             .map(str::trim)
+    }
+
+    /// Start the fixer for a failed CI run, at most once an hour per `key`, so that a fix that fails again does not
+    /// start fixer after fixer. Answers 200 with whether it fired, or 502 when the routine refused.
+    async fn ci_failure(&self, headers: &HeaderMap, alert: FixerAlert) -> Response {
+        if !self.admin_ok(headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let key = format!("fixer/{}", alert.key);
+        let now = Utc::now();
+        if self.fired_lately(&key, now) {
+            return Json(json!({"fired": false, "reason": "fired within the hour"}))
+                .into_response();
+        }
+        let text: String = alert.text.chars().take(4000).collect();
+        if let Err(error) = self.routine.fire(&text).await {
+            warn!("fire routine for a CI failure: {error:#}");
+            return (StatusCode::BAD_GATEWAY, "the fixer routine did not start").into_response();
+        }
+        if let Err(error) = self.store.set(&key, &now) {
+            error!("remember fixer start {key}: {error:#}");
+        }
+        Json(json!({"fired": true})).into_response()
     }
 
     /// Run one source's daily job and, when it succeeds, remember `now` as its last run.
@@ -309,6 +358,13 @@ impl App {
     }
 
     /// Count the consecutive failures of each job in the store, forget the jobs that succeeded, and return the failures
+    /// Whether the fixer was started for `key` in the last hour.
+    fn fired_lately(&self, key: &str, now: DateTime<Utc>) -> bool {
+        self.store
+            .get::<DateTime<Utc>>(key)
+            .is_some_and(|at| now.signed_duration_since(at) < TimeDelta::hours(1))
+    }
+
     /// that have lasted `issue_after` runs, each with its count.
     fn persistent(&self, report: &Report) -> Vec<(Failure, u32)> {
         for (job, results) in report.jobs() {
@@ -343,15 +399,7 @@ impl App {
     pub(crate) fn router(self: Arc<Self>) -> Router {
         let mut router = Router::new()
             .route("/health", get(async || "ok"))
-            .route(
-                // Sentry alerts, from an internal integration's alert rule action: start the fixer routine.
-                "/sentry/alert",
-                post(
-                    async |State(app): State<Arc<Self>>, headers: HeaderMap, body: Bytes| {
-                        app.sentry_alert(&headers, &body)
-                    },
-                ),
-            )
+            .merge(Self::alert_routes())
             .route(
                 "/admin/run",
                 post(
@@ -594,6 +642,15 @@ impl Report {
             (freshness::JOB, &self.freshness),
         ]
     }
+}
+
+/// A failed CI run for the fixer: `key` names what failed (workflow and branch), `text` is the routine payload.
+#[derive(serde::Deserialize)]
+pub(crate) struct FixerAlert {
+    /// What failed, for the hourly limit.
+    key: String,
+    /// The payload for the routine.
+    text: String,
 }
 
 /// The process environment, read once.

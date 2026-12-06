@@ -1,0 +1,45 @@
+name: ci-failure
+
+# Any failed run of the workflows below starts the fixer routine through the collector's /admin/fixer, which holds
+# the routine's token and starts it at most once an hour per workflow and branch. ci-drill fails on purpose, to test
+# this path end to end. The repo is public, so the payload holds names and links only, never log text.
+on:
+  workflow_run:
+    workflows: [collector, query-server, mac, fly-ops, ci-drill]
+    types: [completed]
+
+permissions:
+  actions: read
+
+jobs:
+  fixer:
+    # Runs of this repo only: a fork's pull request must not start the fixer.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository
+      && contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Start the fixer
+        env:
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ toJSON(github.event.workflow_run) }}
+        run: |
+          workflow=$(jq -r .name <<<"$RUN")
+          branch=$(jq -r .head_branch <<<"$RUN")
+          jobs=$(gh api "$(jq -r .jobs_url <<<"$RUN")?per_page=100" --jq '
+            .jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+            | "- job \(.name): step \([.steps[] | select(.conclusion == "failure") | .name] | join(", ")) \(.html_url)"')
+          text=$(jq -r --arg jobs "$jobs" '
+            "GitHub Actions: \(.name) \(.conclusion) on \(.head_branch) (\(.event))\n"
+            + "Run: \(.html_url) (attempt \(.run_attempt))\n"
+            + "Commit: \(.head_sha) \(.head_commit.message | split("\n")[0])\n"
+            + (if (.pull_requests | length) > 0 then "Pull request: #\(.pull_requests[0].number)\n" else "" end)
+            + "Failed:\n\($jobs)"' <<<"$RUN")
+          echo "$text"
+          body=$(jq -n --arg key "$workflow/$branch" --arg text "$text" '{key: $key, text: $text}')
+          curl -fsS --retry 5 --retry-all-errors --max-time 60 -X POST \
+            -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
+            --data "$body" https://glimmering-voice-610.fly.dev/admin/fixer
+          echo
