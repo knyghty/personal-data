@@ -14,22 +14,24 @@ chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
 futures-util = "0.3"
 # DEGIRO's one-time passwords: HMAC-SHA1 TOTP (RFC 6238).
-hmac = "0.12"
+hmac = "0.13"
+# Lowercase hex of SHA-256 digests (sha2 0.11 digests no longer format with {:x}).
+hex = "0.4"
 # IBKR Flex reports are XML.
 quick-xml = "0.42"
 rand = "0.9"
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 # Already in the tree via tracing-subscriber; matches offer names against the watch list.
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rusty-s3 = "0.12.0"
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "ureq", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 serde_urlencoded = "0.7"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -434,7 +436,7 @@ private_doc_tests = "warn"
 unescaped_backticks = "warn"
 
 # Keep RSA key generation fast in tests.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 
 # Thin LTO: full LTO with one codegen unit redoes the whole program on every build, for a server bound by I/O.

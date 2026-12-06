@@ -8,8 +8,8 @@ use anyhow::{Context as _, Result, ensure};
 use axum::extract::Query;
 use axum::routing::get;
 use axum::{Json, Router};
-use rand_core::OsRng;
-use rsa::RsaPrivateKey;
+use getrandom::SysRng;
+use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey as _;
 use rsa::pkcs8::LineEnding;
 use serde_json::{Map, Value, json};
@@ -82,7 +82,7 @@ async fn pulls_library_datasets_and_sidecars_once_per_change() -> Result<()> {
         cfg.kindle_cde_url.clone_from(&base);
         cfg.kindle_api_url = base;
     });
-    let key = tri!(RsaPrivateKey::new(&mut OsRng, 2048));
+    let key = tri!(PrivateKey::new(&mut SysRng, 2048));
     let pem = tri!(key.to_pkcs1_pem(LineEnding::LF));
     tri!(app.store.set(
         AUTH,

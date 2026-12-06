@@ -112,7 +112,7 @@ impl Feed {
         };
         let events = document.events();
         let (header, blocks) = document.split();
-        let header_sha = format!("{:x}", Sha256::digest(&header));
+        let header_sha = hex::encode(Sha256::digest(&header));
         let (events_key, header_key) = (
             format!("calendar/events/{kind}"),
             format!("calendar/header/{kind}"),
@@ -120,7 +120,7 @@ impl Feed {
         let current: BTreeMap<String, String> = events
             .iter()
             .zip(&blocks)
-            .map(|(event, block)| (event_key(event), format!("{:x}", Sha256::digest(block))))
+            .map(|(event, block)| (event_key(event), hex::encode(Sha256::digest(block))))
             .collect();
         let previous: Option<BTreeMap<String, String>> = app.store.get(&events_key);
         let mut body = Map::new();
@@ -264,7 +264,10 @@ impl Ics<'_> {
             match stack.get(1).map(String::as_str) {
                 Some("VTIMEZONE") => out.push(line.clone()),
                 Some("VEVENT") if stack.len() == 2 => match property.name.as_str() {
-                    "UID" => out.push(format!("UID:{:x}", Sha256::digest(property.value))),
+                    "UID" => out.push(format!(
+                        "UID:{}",
+                        hex::encode(Sha256::digest(property.value))
+                    )),
                     "BEGIN" | "END" => out.push(line.clone()),
                     name if KEEP.contains(&name) => out.push(line.clone()),
                     _ => {}

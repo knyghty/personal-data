@@ -15,7 +15,7 @@ use chrono::{TimeDelta, Utc};
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::{EncodePrivateKey as _, LineEnding};
 use rsa::signature::Verifier as _;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -28,8 +28,8 @@ use crate::tri;
 type Asked = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
 
 /// A fresh RSA key and its PKCS#8 PEM.
-fn key() -> Result<(RsaPrivateKey, String)> {
-    let private = tri!(RsaPrivateKey::new(&mut rand_core::OsRng, 2048));
+fn key() -> Result<(PrivateKey, String)> {
+    let private = tri!(PrivateKey::new(&mut getrandom::SysRng, 2048));
     let pem = tri!(private.to_pkcs8_pem(LineEnding::LF)).to_string();
     Ok((private, pem))
 }
@@ -39,7 +39,7 @@ fn key() -> Result<(RsaPrivateKey, String)> {
     clippy::single_call_fn,
     reason = "split out of the pull test, which is over `too_many_lines` otherwise"
 )]
-fn verify(token: &str, private: &RsaPrivateKey) -> Result<()> {
+fn verify(token: &str, private: &PrivateKey) -> Result<()> {
     let mut parts = token.split('.');
     let (Some(head), Some(body), Some(signature)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -63,9 +63,7 @@ fn verify(token: &str, private: &RsaPrivateKey) -> Result<()> {
     let bytes = tri!(BASE64_URL_SAFE_NO_PAD.decode(signature));
     let parsed = tri!(Signature::try_from(bytes.as_slice()));
     let signed = format!("{head}.{body}");
-    tri!(
-        VerifyingKey::<Sha256>::new(RsaPublicKey::from(private)).verify(signed.as_bytes(), &parsed)
-    );
+    tri!(VerifyingKey::<Sha256>::new(PublicKey::from(private)).verify(signed.as_bytes(), &parsed));
     Ok(())
 }
 

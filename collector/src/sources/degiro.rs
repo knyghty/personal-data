@@ -23,7 +23,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use axum::Router;
 use chrono::{DateTime, Duration, Months, NaiveDate, Utc};
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use reqwest::RequestBuilder;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{Value, json};

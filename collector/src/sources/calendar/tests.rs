@@ -88,7 +88,7 @@ async fn setup() -> (Arc<App>, testing::Shared, Fake) {
 
 /// The hex SHA-256 of a UID, as the redaction writes it.
 fn sha(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text))
+    hex::encode(Sha256::digest(text))
 }
 
 /// Redaction keeps only time zones, times, recurrence and status, and hashes UIDs.

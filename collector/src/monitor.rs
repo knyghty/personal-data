@@ -7,7 +7,7 @@ mod tests;
 use core::str::{FromStr, from_utf8};
 
 use anyhow::{Context as _, Error, Result, bail};
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::Sha256;
