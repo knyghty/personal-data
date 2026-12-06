@@ -113,6 +113,19 @@ impl Api<'_> {
         Ok(text)
     }
 
+    /// Whether IBKR accepts a request for the query over its own period, without dates. Only asks for a reference
+    /// code, which it hands out once the statement exists.
+    async fn reference(&self) -> Result<bool> {
+        let text = tri!(
+            self.call("SendRequest", &[("q", self.flex.query.clone())])
+                .await
+        );
+        Ok(match tri!(reply(&text)) {
+            Reply::Reference(_) => true,
+            Reply::Failed(..) | Reply::Report(_) => false,
+        })
+    }
+
     /// The report of the query from `from` to `to`, both included, as stored JSON; `None` when IBKR has no
     /// statement for the window.
     async fn statement(&self, from: NaiveDate, to: NaiveDate) -> Result<Option<Value>> {
@@ -397,10 +410,15 @@ impl Run<'_> {
                 .context("probe start")
         );
         if tri!(self.fetch(start, end).await).is_none() {
+            let undated = if tri!(self.api.reference().await) {
+                "but a request without dates (the query's own period) is accepted, so IBKR refuses the date window"
+            } else {
+                "and also without dates (the query's own period), so the query or its accounts have no statements"
+            };
             bail!(failure(
                 "SendRequest",
                 UNAVAILABLE,
-                &format!("Statement is not available even for {start} to {end}")
+                &format!("Statement is not available for {start} to {end}, {undated}")
             ));
         }
         let full = tri!(window_start(end));
@@ -424,6 +442,20 @@ fn failure(endpoint: &str, code: &str, message: &str) -> String {
         _ => "",
     };
     format!("ibkr {endpoint}: {code} {message}{hint}")
+}
+
+/// Whether `error` is IBKR refusing for a reason only the owner can fix in the portal (no statement, token, query),
+/// which no deploy fixes.
+#[expect(clippy::single_call_fn, reason = "tested on its own")]
+pub(crate) fn owner_must_fix(error: &str) -> bool {
+    ["ibkr SendRequest: ", "ibkr GetStatement: "]
+        .iter()
+        .filter_map(|prefix| error.strip_prefix(prefix))
+        .any(|rest| {
+            ["1003 ", "1010 ", "1012 ", "1014 ", "1015 "]
+                .iter()
+                .any(|code| rest.starts_with(code))
+        })
 }
 
 /// Whether any section other than the account's information has rows.

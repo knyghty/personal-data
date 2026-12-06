@@ -112,7 +112,10 @@ async fn setup(state: Seen) -> (Arc<App>, testing::Shared, Fake) {
             return error_xml("1015", "Token is invalid.");
         }
         let (Some(from), Some(to)) = (param_date(&query, "fd"), param_date(&query, "td")) else {
-            return error_xml("1020", "Invalid request.");
+            // The query's own period: answered, but never fetched in these tests.
+            return "<FlexStatementResponse timestamp=\"x\"><Status>Success</Status><ReferenceCode>0</ReferenceCode>\
+                    </FlexStatementResponse>"
+                .to_owned();
         };
         // Like IBKR, no statement for a window that starts before the account opened.
         if seen.opened.is_some_and(|day| from < day) {
@@ -331,6 +334,10 @@ async fn unavailable_fails_and_hourly_retries() -> Result<()> {
     };
     let text = format!("{error:#}");
     ensure!(text.contains("1003"), "the code: {text}");
+    ensure!(
+        text.contains("also without dates"),
+        "what was tried: {text}"
+    );
     ensure!(testing::lock(&recorded).blobs.is_empty(), "nothing stored");
     ensure!(
         app.store.get::<NaiveDate>(NEXT_KEY).is_none(),
