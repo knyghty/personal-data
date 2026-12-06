@@ -255,3 +255,38 @@ async fn a_sentry_alert_starts_the_fixer() -> Result<()> {
     drop(seen);
     Ok(())
 }
+
+/// A failed CI run starts the fixer once an hour per key; without the admin secret it is refused.
+#[tokio::test]
+async fn a_ci_failure_starts_the_fixer_once_an_hour() -> Result<()> {
+    let (gh, recorded) = testing::fake_github().await;
+    let app = testing::app(&gh);
+    let base = testing::serve(Arc::clone(&app).router()).await;
+    let http = reqwest::Client::new();
+    let post = |secret: &str, key: &str| {
+        http.post(format!("{base}/admin/fixer"))
+            .bearer_auth(secret)
+            .json(&json!({"key": key, "text": format!("GitHub Actions: {key} failed")}))
+            .send()
+    };
+    let refused = tri!(post("wrong", "collector/main").await);
+    ensure!(refused.status() == 401, "a bad secret is refused");
+    let mut fired = Vec::new();
+    for key in ["collector/main", "collector/main", "query-server/main"] {
+        let response = tri!(post(ADMIN, key).await);
+        ensure!(response.status() == 200, "{key}: {}", response.status());
+        let body: Value = tri!(response.json().await);
+        fired.push(body.get("fired").and_then(Value::as_bool) == Some(true));
+    }
+    ensure!(fired == [true, false, true], "fired {fired:?}");
+    let seen = testing::lock(&recorded);
+    ensure!(seen.fires.len() == 2, "the fixer starts twice");
+    ensure!(
+        seen.fires
+            .first()
+            .is_some_and(|text| text == "GitHub Actions: collector/main failed"),
+        "the payload is passed on"
+    );
+    drop(seen);
+    Ok(())
+}

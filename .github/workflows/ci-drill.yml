@@ -1,0 +1,15 @@
+name: ci-drill
+
+# Fails on purpose, to check that a failed run starts the fixer through ci-failure. Start it from the Actions tab or
+# with `gh api -X POST repos/knyghty/personal-data/actions/workflows/ci-drill.yml/dispatches -f ref=main`.
+on:
+  workflow_dispatch:
+
+jobs:
+  fail:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail on purpose
+        run: |
+          echo "ci-drill fails on purpose"
+          exit 1
