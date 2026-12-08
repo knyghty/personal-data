@@ -132,6 +132,8 @@ def _attach() -> duckdb.DuckDBPyConnection:
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
         # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
         con.execute("LOAD excel")
+        # And httpfs, so queries can read the query log in the bucket; the lake loads it only when it reads data.
+        con.execute("LOAD httpfs")
         # The query log too (querylog.py), so the connector can find common queries.
         con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}', '{querylog.PREFIX}']")
         con.execute("SET GLOBAL TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
