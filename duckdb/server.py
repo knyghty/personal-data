@@ -83,7 +83,12 @@ mcp = MCPServer(
         "`query` with DuckDB SQL. Timestamps are TIMESTAMPTZ in UTC; the user lives in Europe/Amsterdam, so use "
         "AT TIME ZONE 'Europe/Amsterdam' for local days and hours. Aggregate in SQL rather than fetching raw rows. "
         "The raw JSON the tables come from can be read with read_json('raw/<source>/<type>/**/*.json') when a "
-        "table lacks a field."
+        "table lacks a field. "
+        "Column names come from each source, so take them from `tables` rather than guessing: a row's time is "
+        "usually `ts`, a local date `day`, a span `start_ts`/`end_ts`. Write AS before every alias: without it, keywords "
+        "such as rows, first, last, day, days, out and at are syntax errors (double-quote them elsewhere). Queries share 1 GB of memory: "
+        "filter and aggregate big tables (apple_sample, withings_intraday, dns_query, knmi_10min) instead of "
+        "SELECT *."
     ),
 )
 
@@ -172,7 +177,8 @@ def query(sql: str, max_rows: int = 200) -> str:
     """Run one read-only DuckDB SQL query and return the result as tab-separated text.
 
     Returns at most `max_rows` rows (and about 60,000 characters); say so and aggregate instead of
-    raising it when you need many rows. Queries are cancelled after two minutes.
+    raising it when you need many rows. Queries are cancelled after two minutes. Take column names from
+    `tables`, and write AS before every alias: `count(*) AS days`, since a bare keyword alias is a syntax error.
     """
     with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="query") as span:
         span.set_data("db.query.text", sql[:2000])
