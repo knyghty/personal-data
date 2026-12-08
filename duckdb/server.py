@@ -14,7 +14,8 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 - POST /sql: one read-only query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`.
 - /map: a map behind a passkey login; see web.py.
 
-With SENTRY_DSN set, tool calls, builds and each wake are traced in Sentry; see telemetry.py.
+With SENTRY_DSN set, tool calls, builds and each wake are traced in Sentry; see telemetry.py. Every tool call and
+/sql query is logged for good to logs/queries/ in the bucket, and for 30 days to Sentry Logs; see querylog.py.
 
 The process exits after IDLE_SECONDS without a person's requests (MCP tool calls, web pages) or builds, which stops
 the machine; the next request starts it again. Machine traffic (ingest, status, /sql, health) keeps it up only
@@ -51,6 +52,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
+import querylog
 import sync
 import web
 
@@ -130,7 +132,8 @@ def _attach() -> duckdb.DuckDBPyConnection:
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
         # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
         con.execute("LOAD excel")
-        con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}']")
+        # The query log too (querylog.py), so the connector can find common queries.
+        con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}', '{querylog.PREFIX}']")
         con.execute("SET GLOBAL TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
     except BaseException:
         con.close()  # an attached catalog stays locked until its connection closes
@@ -141,6 +144,7 @@ def _attach() -> duckdb.DuckDBPyConnection:
 @mcp.tool()
 def tables() -> str:
     """List every table with its description and columns, and when the data was last built."""
+    started, t0 = querylog.now(), time.monotonic()
     with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="tables"), connect() as con, sentry_sdk.start_span(
         op="db.query", name="list tables"
     ):
@@ -157,6 +161,7 @@ def tables() -> str:
     lines = [f"Built at {built} UTC.", ""]
     for name, comment, size, columns in rows:
         lines.append(f"{name} (~{size} rows){': ' + comment if comment else ''}\n  {columns}")
+    querylog.record("tables", started, (time.monotonic() - t0) * 1000, rows=len(rows))
     return "\n".join(lines)
 
 
@@ -170,10 +175,18 @@ def query(sql: str, max_rows: int = 200) -> str:
     with sentry_sdk.start_span(op=telemetry.TOOL_OP, name="query") as span:
         span.set_data("db.query.text", sql[:2000])
         span.set_data("max_rows", max_rows)
-        return run_query(sql, max_rows, span)
+        started, t0, stats = querylog.now(), time.monotonic(), {}
+        try:
+            return run_query(sql, max_rows, span, stats)
+        except Exception as e:
+            stats.setdefault("error", repr(e)[:2000])
+            raise
+        finally:
+            querylog.record("query", started, (time.monotonic() - t0) * 1000, sql=sql, max_rows=max_rows, **stats)
 
 
-def run_query(sql: str, max_rows: int, span) -> str:
+def run_query(sql: str, max_rows: int, span, stats: dict) -> str:
+    """Run `sql`; put what the query log keeps (rows, chars, error, truncated) in `stats`."""
     with connect() as con:
         timer = threading.Timer(QUERY_TIMEOUT, con.interrupt)
         timer.start()
@@ -181,12 +194,14 @@ def run_query(sql: str, max_rows: int, span) -> str:
             with sentry_sdk.start_span(op="db.query", name="execute"):
                 cur = con.execute(sql)
                 if cur.description is None:
+                    stats["rows"] = 0
                     return "OK"
                 header = "\t".join(d[0] for d in cur.description)
                 rows = cur.fetchmany(max_rows + 1)
         except duckdb.Error as e:
             span.set_status("internal_error")
             span.set_data("error", str(e)[:500])
+            stats["error"] = str(e)[:2000]
             return f"Error: {e}"
         finally:
             timer.cancel()
@@ -195,6 +210,8 @@ def run_query(sql: str, max_rows: int, span) -> str:
     span.set_data("rows", len(rows))
     span.set_data("chars", len(text))
     span.set_data("server_peak_mb", telemetry.peak_mb())
+    # rows is what came back, up to max_rows + 1: more than max_rows means the answer was cut.
+    stats.update(rows=len(rows), chars=len(text), truncated=len(rows) > max_rows or len(text) > MAX_CHARS)
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "\n… output cut at 60,000 characters"
     elif len(rows) > max_rows:
@@ -376,10 +393,14 @@ async def sql(request: Request) -> Response:
     if request.headers.get("authorization") != f"Bearer {TOKEN}":
         return PlainTextResponse("unauthorized\n", status_code=401)
     text = (await request.body()).decode()
+    started, t0 = querylog.now(), time.monotonic()
     try:
-        return JSONResponse(await asyncio.to_thread(sql_rows, text))
+        rows = await asyncio.to_thread(sql_rows, text)
     except duckdb.Error as e:
+        querylog.record("http_sql", started, (time.monotonic() - t0) * 1000, sql=text, error=str(e)[:2000])
         return JSONResponse({"error": str(e)}, status_code=400)
+    querylog.record("http_sql", started, (time.monotonic() - t0) * 1000, sql=text, rows=len(rows))
+    return JSONResponse(rows)
 
 
 async def rebuild(request: Request) -> PlainTextResponse:
