@@ -126,8 +126,8 @@ def _attach() -> duckdb.DuckDBPyConnection:
         },
     )
     try:
-        if LAKE_DATA.startswith("s3://"):
-            con.execute(sync.secret())
+        # The bucket's secret, for the lake's data and the query log (querylog.py) in it.
+        con.execute(sync.secret())
         con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS personal (READ_ONLY)")
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
         # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
