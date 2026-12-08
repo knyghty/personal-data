@@ -10,6 +10,7 @@ import resource
 import time
 
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
 TOOL_OP = "mcp.tool"
@@ -41,6 +42,9 @@ def init(component: str) -> None:
         before_send=scrub,
         before_send_transaction=keep_transaction,
         send_default_pii=False,
+        # Sentry Logs for querylog.py's entries only: the logging module's records stay out.
+        enable_logs=True,
+        integrations=[LoggingIntegration(sentry_logs_level=None)],
         # The release is the deployed image; Fly sets the image ref.
         release=os.environ.get("FLY_IMAGE_REF", "").rsplit(":", 1)[-1] or None,
         server_name=component,
