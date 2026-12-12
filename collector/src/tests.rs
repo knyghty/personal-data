@@ -168,8 +168,10 @@ async fn a_repeated_failure_starts_the_fixer_once_and_every_failed_run_returns_5
     ensure!(
         seen.fires.first().is_some_and(|text| {
             text.starts_with("Collector: apple_health hourly failed\n\nno push from the phone's")
+                && text.contains("\n\nCollector state at ")
+                && text.contains("\n- apple_health hourly (2): no push from the phone's")
         }),
-        "the payload names the source, the job and the error"
+        "the payload names the source, the job and the error, then the last run's failed jobs"
     );
     drop(seen);
     Ok(())
@@ -248,10 +250,10 @@ async fn a_sentry_alert_starts_the_fixer() -> Result<()> {
     let seen = testing::lock(&recorded);
     ensure!(seen.fires.len() == 1, "the fixer starts once");
     ensure!(
-        seen.fires
-            .first()
-            .is_some_and(|text| text.starts_with("Sentry alert: Cron failure: hourly-run")),
-        "the payload names the alert"
+        seen.fires.first().is_some_and(|text| text
+            .starts_with("Sentry alert: Cron failure: hourly-run")
+            && text.ends_with("\n\nCollector state: no run recorded yet.")),
+        "the payload names the alert, then the collector's state"
     );
     drop(seen);
     Ok(())
@@ -283,10 +285,10 @@ async fn a_ci_failure_starts_the_fixer_once_an_hour() -> Result<()> {
     let seen = testing::lock(&recorded);
     ensure!(seen.fires.len() == 2, "the fixer starts twice");
     ensure!(
-        seen.fires
-            .first()
-            .is_some_and(|text| text == "GitHub Actions: collector/main failed"),
-        "the payload is passed on"
+        seen.fires.first().is_some_and(
+            |text| text.starts_with("GitHub Actions: collector/main failed\n\nCollector state")
+        ),
+        "the payload is passed on, with the collector's state"
     );
     drop(seen);
     Ok(())

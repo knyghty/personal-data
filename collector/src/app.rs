@@ -1,6 +1,7 @@
 //! Process-wide configuration and shared clients, the routes and the job run.
 
 use alloc::sync::Arc;
+use core::fmt::Write as _;
 use core::str::FromStr;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::time::Duration;
@@ -38,6 +39,36 @@ use crate::tri;
 /// Consecutive failed runs of a job before it gets a Sentry issue and a failed check-in. Upstream APIs time out or
 /// answer 5xx for an hour now and then, and the next run picks up where the cursor stayed.
 const ISSUE_AFTER: u32 = 2;
+
+/// Characters of each job error in the fixer's payload.
+const ERROR_CHARS: usize = 600;
+
+/// Store key of the last run's summary, for the fixer.
+const LAST_RUN: &str = "last_run";
+
+/// A failed job of the last run, as the fixer sees it.
+#[derive(serde::Deserialize, Serialize)]
+struct LastFailure {
+    /// The error.
+    error: String,
+    /// `hourly`, `daily` or `freshness`.
+    job: String,
+    /// Consecutive runs it has failed, this one included.
+    runs: u32,
+    /// The source's name.
+    source: String,
+}
+
+/// The last run's summary, for the fixer.
+#[derive(serde::Deserialize, Serialize)]
+struct LastRun {
+    /// When it ended.
+    at: DateTime<Utc>,
+    /// Its failed jobs.
+    failures: Vec<LastFailure>,
+    /// How long it took.
+    seconds: f64,
+}
 
 /// Shared state of every request handler and job.
 pub(crate) struct App {
@@ -316,7 +347,8 @@ impl App {
             return Json(json!({"fired": false, "reason": "fired within the hour"}))
                 .into_response();
         }
-        let text: String = alert.text.chars().take(4000).collect();
+        let short: String = alert.text.chars().take(4000).collect();
+        let text = format!("{short}\n\n{}", self.fixer_context(now));
         if let Err(error) = self.routine.fire(&text).await {
             warn!("fire routine for a CI failure: {error:#}");
             return (StatusCode::BAD_GATEWAY, "the fixer routine did not start").into_response();
@@ -362,14 +394,17 @@ impl App {
             || sentry::capture_message(&event, sentry::Level::Error),
         );
         if count == issue_after(source) && self.routine.configured() {
-            let fired = self.routine.fire(&format!("{title}\n\n{message}")).await;
+            let context = self.fixer_context(Utc::now());
+            let fired = self
+                .routine
+                .fire(&format!("{title}\n\n{message}\n\n{context}"))
+                .await;
             if let Err(error) = fired {
                 error!("fire routine for {source} {job}: {error:#}");
             }
         }
     }
 
-    /// Count the consecutive failures of each job in the store, forget the jobs that succeeded, and return the failures
     /// Whether the fixer was started for `key` in the last hour.
     fn fired_lately(&self, key: &str, now: DateTime<Utc>) -> bool {
         self.store
@@ -377,6 +412,36 @@ impl App {
             .is_some_and(|at| now.signed_duration_since(at) < TimeDelta::hours(1))
     }
 
+    /// What the fixer needs to know about the collector without the admin secret or a Sentry login: when the last run
+    /// ended and every job that failed in it, with its streak and error. Appended to every payload the collector sends.
+    pub(crate) fn fixer_context(&self, now: DateTime<Utc>) -> String {
+        let Some(last) = self.store.get::<LastRun>(LAST_RUN) else {
+            return "Collector state: no run recorded yet.".to_owned();
+        };
+        let ago = now.signed_duration_since(last.at).num_minutes();
+        let mut out = format!(
+            "Collector state at {}:\nLast run ended {} ({ago} min ago) after {:.0} s.",
+            now.format("%Y-%m-%d %H:%M UTC"),
+            last.at.format("%Y-%m-%d %H:%M UTC"),
+            last.seconds,
+        );
+        if last.failures.is_empty() {
+            out.push_str("\nEvery job of that run succeeded.");
+        } else {
+            out.push_str("\nFailed jobs of that run (runs in a row, error):");
+            for failure in &last.failures {
+                let error: String = failure.error.chars().take(ERROR_CHARS).collect();
+                let _infallible = write!(
+                    out,
+                    "\n- {} {} ({}): {error}",
+                    failure.source, failure.job, failure.runs
+                );
+            }
+        }
+        out
+    }
+
+    /// Count the consecutive failures of each job in the store, forget the jobs that succeeded, and return the failures
     /// that have lasted `issue_after` runs, each with its count.
     fn persistent(&self, report: &Report) -> Vec<(Failure, u32)> {
         for (job, results) in report.jobs() {
@@ -405,6 +470,31 @@ impl App {
                 (count >= after).then_some((failure, count))
             })
             .collect()
+    }
+
+    /// Remember what the run did for `fixer_context`, with each failure's streak from the store.
+    fn remember_run(&self, report: &Report) {
+        let failures = report
+            .failures()
+            .into_iter()
+            .map(|failure| LastFailure {
+                runs: self
+                    .store
+                    .get::<u32>(&format!("failures/{}/{}", failure.source, failure.job))
+                    .unwrap_or(1),
+                error: failure.error,
+                job: failure.job,
+                source: failure.source,
+            })
+            .collect();
+        let last = LastRun {
+            at: Utc::now(),
+            failures,
+            seconds: report.seconds,
+        };
+        if let Err(error) = self.store.set(LAST_RUN, &last) {
+            error!("remember the last run: {error:#}");
+        }
     }
 
     /// All routes: the admin endpoints plus every source's own.
@@ -565,9 +655,11 @@ impl App {
             report
         };
         let persistent = self.persistent(&report);
-        self.cron
-            .finish(&self.http, &check_in, persistent.is_empty())
-            .await;
+        self.remember_run(&report);
+        // The check-in fails only for what a deploy or a code change can fix: a phone that stopped pushing or stale
+        // data is escalated as its own issue, and a red check-in would only start the fixer a second time for it.
+        let ok = persistent.iter().all(|streak| !streak.0.fails_run());
+        self.cron.finish(&self.http, &check_in, ok).await;
         for streak in &persistent {
             self.escalate(&streak.0, streak.1).await;
         }
@@ -605,10 +697,11 @@ impl App {
         }
         let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let resource = header("sentry-hook-resource");
-        let Some(text) = monitor::alert_text(resource, &parsed) else {
+        let Some(alert) = monitor::alert_text(resource, &parsed) else {
             info!("sentry {resource} webhook needs no fixer");
             return StatusCode::OK;
         };
+        let text = format!("{alert}\n\n{}", self.fixer_context(Utc::now()));
         let tracker = self.tasks.clone();
         drop(tracker.spawn(async move {
             if let Err(error) = self.routine.fire(&text).await {
