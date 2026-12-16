@@ -1610,6 +1610,49 @@ SELECT DISTINCT ON (e->>'uuid')
 FROM e
 ORDER BY e->>'uuid', filename DESC;
 
+-- Every message in the Mac's Messages database: SMS, MMS, RCS and iMessage, sent with the push since 2026-12-16.
+-- Each push holds only messages it has not sent before, but a failed push is sent again, so later files win per guid.
+-- read_text and json_transform parse one push at a time and only the messages field.
+-- incremental: raw/screen_time/push/**/*.json
+-- merge: guid
+CREATE OR REPLACE TABLE message AS
+WITH m AS (
+  SELECT filename, json_transform(content, '{"host": "VARCHAR"}').host AS host,
+         unnest(json_transform(content, '{"messages": [{"rowid": "BIGINT", "guid": "VARCHAR", "service": "VARCHAR",
+           "account": "VARCHAR", "is_from_me": "BIGINT", "handle": "VARCHAR", "handle_service": "VARCHAR",
+           "handle_country": "VARCHAR", "destination_caller_id": "VARCHAR", "subject": "VARCHAR", "text": "VARCHAR",
+           "is_read": "BIGINT", "is_sent": "BIGINT", "is_delivered": "BIGINT", "is_audio_message": "BIGINT",
+           "item_type": "BIGINT", "associated_message_type": "BIGINT", "associated_message_guid": "VARCHAR",
+           "associated_message_emoji": "VARCHAR", "thread_originator_guid": "VARCHAR", "reply_to_guid": "VARCHAR",
+           "balloon_bundle_id": "VARCHAR", "expressive_send_style_id": "VARCHAR", "group_title": "VARCHAR",
+           "group_action_type": "BIGINT", "error": "BIGINT", "chat": "VARCHAR", "chat_guid": "VARCHAR",
+           "chat_name": "VARCHAR", "chat_service": "VARCHAR", "chat_style": "BIGINT", "date": "DOUBLE",
+           "date_read": "DOUBLE", "date_delivered": "DOUBLE", "date_edited": "DOUBLE", "date_retracted": "DOUBLE",
+           "participants": ["VARCHAR"],
+           "attachments": [{"name": "VARCHAR", "mime_type": "VARCHAR", "bytes": "BIGINT", "path": "VARCHAR"}]}]}').messages) AS m
+  FROM read_text($files)
+)
+SELECT m.guid, to_timestamp(978307200 + m.date) AS ts, host, m.service, m.is_from_me = 1 AS is_from_me,
+       m.handle, m.chat, nullif(m.chat_name, '') AS chat_name, m.chat_style = 43 AS is_group, m.participants,
+       m.text, nullif(m.subject, '') AS subject, m.attachments,
+       CASE WHEN m.associated_message_type BETWEEN 2000 AND 2007 THEN
+              ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji', 'sticker'][m.associated_message_type - 1999]
+            WHEN m.associated_message_type BETWEEN 3000 AND 3007 THEN
+              'remove ' || ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji', 'sticker'][m.associated_message_type - 2999]
+       END AS reaction,
+       m.associated_message_emoji AS reaction_emoji,
+       regexp_replace(m.associated_message_guid, '^(p:\d+/|bp:)', '') AS reaction_to_guid,
+       coalesce(m.thread_originator_guid, m.reply_to_guid) AS reply_to_guid,
+       to_timestamp(978307200 + m.date_read) AS read_at, to_timestamp(978307200 + m.date_delivered) AS delivered_at,
+       to_timestamp(978307200 + m.date_edited) AS edited_at, to_timestamp(978307200 + m.date_retracted) AS retracted_at,
+       m.is_read = 1 AS is_read, m.is_sent = 1 AS is_sent, m.is_delivered = 1 AS is_delivered,
+       m.is_audio_message = 1 AS is_audio, m.item_type, m.group_action_type, nullif(m.group_title, '') AS group_title,
+       m.balloon_bundle_id, m.expressive_send_style_id, nullif(m.error, 0) AS error, m.account,
+       m.destination_caller_id, m.handle_service, m.handle_country, m.chat_guid, m.chat_service, m.rowid
+FROM m
+WHERE m.guid IS NOT NULL
+QUALIFY row_number() OVER (PARTITION BY m.guid ORDER BY filename DESC) = 1;
+
 -- Shell commands on the Mac: the time and the command word only.
 CREATE OR REPLACE TABLE shell_command AS
 SELECT DISTINCT ON (host, c->>'shell', (c->>'time')::TIMESTAMPTZ, c->>'command')
@@ -2970,6 +3013,7 @@ COMMENT ON TABLE notification IS 'Notifications on the Mac per app (bundle id). 
 COMMENT ON TABLE photo IS 'Every photo and video in the owner''s Apple Photos library (iCloud Photos, all devices), metadata only: when and where it was taken (lat and lon are null without GPS), camera, and whether it is a screenshot, favourite, hidden or trashed. Photos taken on his phones with location are a location history of their own. imported_by is the app that saved it (com.apple.camera for the camera, others for saved or shared images). raw has every field the helper sends.';
 COMMENT ON TABLE photo_label IS 'What Apple Photos'' on-device analysis found in each photo (join photo on uuid), from its search index: kind scene (objects and scenes, e.g. Beach, Bicycle, Food, Receipt), species (plants and animals, e.g. a cat breed), landmark, landmark_type, place (street up to country names from the location), business, event (concerts with performer and genre), meaning (e.g. Entertainment), trip, holiday, activity, sound, caption, app, and text: one row per word read from the image (OCR), in no order. category is Apple''s undocumented number behind kind; kind other for numbers not yet named. Search with ilike on label.';
 COMMENT ON TABLE photo_person IS 'Faces Apple Photos detected in each photo (join photo on uuid): one row per face, person is Photos'' id for the person the face was grouped into (null when not grouped), name the name given to that person in Photos (null when unnamed; the owner has named nobody yet). Count distinct person per photo for how many people are in it, or group by person to find the same person across photos.';
+COMMENT ON TABLE message IS 'Every text message on the owner''s Mac (Messages in iCloud, so the iPhone''s too): SMS, MMS, RCS and iMessage, sent and received, one row per message. service says which (SMS, RCS, iMessage). handle is the other party: a phone number, email or sender name such as KPN; for messages he sent in a group it is null, so use chat and participants. chat is the conversation''s identifier, chat_name its name for named groups. text is the message text (null for attachments only and some system items); attachments lists file names, types and sizes, not contents. reaction is a tapback (love, like, dislike, laugh, emphasize, question, emoji, sticker, or remove ...) on the message reaction_to_guid, and those rows are not real messages; item_type <> 0 are group events (renames, joins). read_at is when he read it (received) or it was read (sent, iMessage only). Messages edited or deleted after they were sent keep their first copy.';
 COMMENT ON TABLE podcast_episode IS 'Apple Podcasts episodes the owner played, saved, bookmarked or downloaded, from the Podcasts library on his Mac, which iCloud keeps in step with the iPhone: one row per episode, the newest copy sent. playhead_s is where he is in the episode (0 after it is finished), play_count how often it was started, last_played_at when he last listened, play_state the app''s raw state (0 unplayed or finished, 1 and 2 appear for in-progress and played; not documented), subscribed whether he follows the podcast. Episodes never touched are not sent, and since the helper started in November 2026 only the current state is known, not each listening session; older copies are in raw/screen_time/push/. Spoken-word listening also shows up in media_play (app com.apple.podcasts).';
 COMMENT ON TABLE shell_command IS 'Commands the owner ran in a terminal on his Mac: ts when the command started, shell zsh or fish, command its first word only (the program, e.g. git, cargo, claude), with wrappers like sudo and VAR=value assignments skipped; arguments are never sent. duration_s is how long it ran (zsh only). zsh history goes back to October 2023, fish to late 2023. Commands run inside Claude Code tool calls are not here, only what the owner typed; see claude_code_event for those.';
 COMMENT ON TABLE obsidian IS 'The owner''sObsidian notes as metadata only, from the iCloud vault on his Mac: one row per version the helper saw, so a note appears again each time it changed between two 15-minute runs, and once with deleted = true when it was removed or renamed away (that row has only path and sent_at). path is the file within the vault, folder and name its parts, ext md for notes and cook for cooklang recipes; created_at and modified_at are the file times, words and lines count the body without front matter (null for files that are not text), tags the #tags and front matter tags, links the targets of [[wiki links]]. sent_at is when the Mac pushed the row. The text never leaves the Mac. Starts November 2026 with one row per note as it then was; older modified_at values are the file times, not observed edits. For what he was writing when, order by modified_at and look at the newest row per path for the current vault.';

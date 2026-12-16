@@ -1,6 +1,6 @@
 //! Push this Mac's app usage, the app focus of the iPhones and iPads that share Screen Time with it, Biome media
 //! and context records, Claude Code activity, Safari, Firefox and Orion history, Photos metadata, Podcasts play state,
-//! Obsidian note metadata, shell command history and the aircraft polled near home to the collector, and upload the
+//! Obsidian note metadata, shell command history, every message in Messages and the aircraft polled near home to the collector, and upload the
 //! files dropped in the inbox folder. launchd runs it every 15 minutes, and `--flights` every minute.
 
 extern crate alloc;
@@ -10,6 +10,7 @@ pub mod browser;
 pub mod claude;
 pub mod flights;
 pub mod inbox;
+pub mod messages;
 pub mod obsidian;
 pub mod photos;
 pub mod podcasts;
@@ -47,6 +48,8 @@ const BROWSER_CAP: usize = 20_000;
 const CLAUDE_BUDGET: u64 = 64 << 20;
 /// The collector's ingest endpoint, written into a new config.
 const DEFAULT_URL: &str = "https://glimmering-voice-610.fly.dev/screen-time/ingest";
+/// Messages to send per run; the rest waits for the next run.
+const MESSAGES_CAP: usize = 20_000;
 /// Obsidian notes to send per run; the rest waits for the next run.
 const OBSIDIAN_CAP: usize = 5_000;
 /// The Obsidian vault iCloud syncs, under home.
@@ -151,6 +154,7 @@ impl Mac<'_> {
         tri!(self.collect_photos(state, &mut next, &mut payload));
         tri!(self.collect_podcasts(state, &mut next, &mut payload));
         tri!(self.collect_shells(state, &mut next, &mut payload));
+        tri!(self.collect_messages(state, &mut next, &mut payload));
         payload.sent_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         Ok((payload, next))
     }
@@ -306,6 +310,26 @@ impl Mac<'_> {
         Ok(())
     }
 
+    /// Read new messages, SMS and iMessage alike.
+    fn collect_messages(
+        self,
+        state: &State,
+        next: &mut State,
+        payload: &mut Payload,
+    ) -> Result<()> {
+        if let Some((rows, cursor)) = tri!(soft(
+            "Messages",
+            messages::Messages {
+                db: &self.home.join("Library/Messages/chat.db"),
+            }
+            .messages(state.messages, MESSAGES_CAP),
+        )) {
+            next.messages = cursor;
+            payload.messages = rows;
+        }
+        Ok(())
+    }
+
     /// Read changed and deleted Obsidian notes.
     fn collect_obsidian(
         self,
@@ -426,7 +450,7 @@ impl Mac<'_> {
         tri!(next.save(&state_path));
         tri!(flights.sent());
         log(&format!(
-            "sent {} mac usage, {} focus, {} media, {} claude, {} browser, {} photos, {} photo labels, {} podcasts, {} obsidian, {} shell, {} flight polls, {} bytes",
+            "sent {} mac usage, {} focus, {} media, {} claude, {} browser, {} photos, {} photo labels, {} podcasts, {} obsidian, {} shell, {} messages, {} flight polls, {} bytes",
             payload.mac_usage.len(),
             payload.focus.len(),
             payload.media.len(),
@@ -437,6 +461,7 @@ impl Mac<'_> {
             payload.podcasts.len(),
             payload.obsidian.len(),
             payload.shell.len(),
+            payload.messages.len(),
             payload.flights.len(),
             body.len()
         ));
@@ -491,6 +516,8 @@ struct Payload {
     mac_usage: Vec<apple::MacUsage>,
     /// New Biome media and context records.
     media: Vec<apple::Media>,
+    /// New messages.
+    messages: Vec<Value>,
     /// Changed and deleted Obsidian notes.
     obsidian: Vec<Value>,
     /// Changed Photos labels.
@@ -522,6 +549,7 @@ impl Payload {
             && self.podcasts.is_empty()
             && self.obsidian.is_empty()
             && self.shell.is_empty()
+            && self.messages.is_empty()
             && self.flights.is_empty()
     }
 }
@@ -532,7 +560,7 @@ impl Serialize for Payload {
     where
         Ser: Serializer,
     {
-        let mut payload = tri!(serializer.serialize_struct("Payload", 15));
+        let mut payload = tri!(serializer.serialize_struct("Payload", 16));
         tri!(payload.serialize_field("host", &self.host));
         tri!(payload.serialize_field("sent_at", &self.sent_at));
         tri!(payload.serialize_field("mac_usage", &self.mac_usage));
@@ -547,6 +575,7 @@ impl Serialize for Payload {
         tri!(payload.serialize_field("podcasts", &self.podcasts));
         tri!(payload.serialize_field("obsidian", &self.obsidian));
         tri!(payload.serialize_field("shell", &self.shell));
+        tri!(payload.serialize_field("messages", &self.messages));
         tri!(payload.serialize_field("flights", &self.flights));
         payload.end()
     }
@@ -736,6 +765,9 @@ struct State {
     /// Rows sent that knowledgeC returns again within the overlap.
     #[serde(default)]
     mac_seen: BTreeSet<String>,
+    /// Newest Messages `message.ROWID` sent.
+    #[serde(default)]
+    messages: i64,
     /// The fields last sent per Obsidian note.
     #[serde(default)]
     obsidian: obsidian::Sent,
@@ -775,7 +807,7 @@ impl Serialize for State {
     where
         Ser: Serializer,
     {
-        let mut state = tri!(serializer.serialize_struct("State", 13));
+        let mut state = tri!(serializer.serialize_struct("State", 14));
         tri!(state.serialize_field("mac_created", &self.mac_created));
         tri!(state.serialize_field("mac_seen", &self.mac_seen));
         tri!(state.serialize_field("catalog", &self.catalog));
@@ -789,6 +821,7 @@ impl Serialize for State {
         tri!(state.serialize_field("podcasts", &self.podcasts));
         tri!(state.serialize_field("obsidian", &self.obsidian));
         tri!(state.serialize_field("shell", &self.shell));
+        tri!(state.serialize_field("messages", &self.messages));
         state.end()
     }
 }
