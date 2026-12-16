@@ -1,6 +1,6 @@
 //! Push this Mac's app usage, the app focus of the iPhones and iPads that share Screen Time with it, Biome media
 //! and context records, Claude Code activity, Safari, Firefox and Orion history, Photos metadata, Podcasts play state,
-//! Obsidian note metadata, shell command history, every message in Messages and the aircraft polled near home to the collector, and upload the
+//! Obsidian note metadata, shell command history, SMS and RCS messages and the aircraft polled near home to the collector, and upload the
 //! files dropped in the inbox folder. launchd runs it every 15 minutes, and `--flights` every minute.
 
 extern crate alloc;
@@ -310,7 +310,7 @@ impl Mac<'_> {
         Ok(())
     }
 
-    /// Read new messages, SMS and iMessage alike.
+    /// Read new SMS and RCS messages; iMessages are not read.
     fn collect_messages(
         self,
         state: &State,
@@ -516,7 +516,7 @@ struct Payload {
     mac_usage: Vec<apple::MacUsage>,
     /// New Biome media and context records.
     media: Vec<apple::Media>,
-    /// New messages.
+    /// New SMS and RCS messages.
     messages: Vec<Value>,
     /// Changed and deleted Obsidian notes.
     obsidian: Vec<Value>,

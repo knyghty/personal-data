@@ -64,7 +64,7 @@ fn reads_a_real_messages_database() -> Result<()> {
     Ok(())
 }
 
-/// Send each message once, in row id order, with its chat, sender, attachments and text from either column.
+/// Send each SMS and RCS message once, and no iMessage, in row id order, with its chat, sender, attachments and text from either column.
 #[test]
 fn sends_messages_after_the_cursor() -> Result<()> {
     let dir = env::temp_dir().join(format!("personal-data-mac-messages-{}", process::id()));
@@ -92,9 +92,11 @@ fn sends_messages_after_the_cursor() -> Result<()> {
                                   '+31612345678', 'iMessage', '');
          INSERT INTO chat_handle_join VALUES (1, 1), (2, 2);
          INSERT INTO message VALUES (1, 'G1', 'Werkzaamheden', 1, 'SMS', 787000000000000000, 0, 0, NULL, 0),
-                                    (2, 'G2', NULL, 2, 'iMessage', 787000060000000000, 787000070000000000, 1, NULL, 0),
-                                    (3, 'G3', NULL, 2, 'iMessage', 787000080000000000, 0, 0, NULL, 2000);
-         INSERT INTO chat_message_join VALUES (1, 1, 0), (2, 2, 0), (2, 3, 0);
+                                    (2, 'G2', NULL, 2, 'RCS', 787000060000000000, 787000070000000000, 1, NULL, 0),
+                                    (3, 'G3', NULL, 2, 'iMessage', 787000070000000000, 0, 0, NULL, 0),
+                                    (4, 'G4', NULL, 2, 'SMS', 787000080000000000, 0, 0, NULL, 2000),
+                                    (5, 'G5', 'Hoi', 2, 'iMessage', 787000090000000000, 0, 0, NULL, 0);
+         INSERT INTO chat_message_join VALUES (1, 1, 0), (2, 2, 0), (2, 3, 0), (2, 4, 0), (2, 5, 0);
          INSERT INTO attachment VALUES (1, '~/Library/Messages/Attachments/x/IMG_1.heic', 'image/heic',
                                         'IMG_1.heic', 1234);
          INSERT INTO message_attachment_join VALUES (2, 1);",
@@ -144,11 +146,13 @@ fn sends_messages_after_the_cursor() -> Result<()> {
 
     let (rest, last) = tri!(messages.messages(cursor, 10));
     ensure!(
-        rest.len() == 1 && last == 3,
-        "only the message after the cursor"
+        rest.len() == 1
+            && rest.first().and_then(|row| row.get("guid")) == Some(&json!("G4"))
+            && last == 5,
+        "only the SMS after the cursor, and the cursor past the iMessages: {rest:?} {last}"
     );
     let (none, same) = tri!(messages.messages(last, 10));
-    ensure!(none.is_empty() && same == 3, "nothing new keeps the cursor");
+    ensure!(none.is_empty() && same == 5, "nothing new keeps the cursor");
     tri!(fs::remove_dir_all(&dir));
     Ok(())
 }

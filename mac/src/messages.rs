@@ -1,4 +1,5 @@
-//! Read every message in the Messages database: SMS, MMS, RCS and iMessage, sent and received.
+//! Read the carrier text messages in the Messages database: SMS, MMS and RCS, sent and received. iMessages are
+//! not read.
 //!
 //! Each message has its text, sender, chat and attachment names. With Messages in iCloud (or Text Message
 //! Forwarding) the Mac holds the iPhone's texts too.
@@ -18,6 +19,9 @@ use serde_json::Value;
 use crate::apple::open_copy;
 use crate::browser::{col, columns, exists};
 use crate::tri;
+
+/// The services read; iMessage is left out.
+const SERVICES: &str = "'SMS', 'RCS'";
 
 /// Output key and column of `message` (`m`), `handle` (`h`) or `chat` (`c`), with times converted by `time`.
 const FIELDS: &[(&str, &str, &str)] = &[
@@ -79,8 +83,8 @@ pub(super) struct Messages<'db> {
 }
 
 impl Messages<'_> {
-    /// Up to `limit` messages with a row id after `since`, oldest id first, as JSON objects, and the newest row id
-    /// read (`since` when there is none).
+    /// Up to `limit` SMS and RCS messages with a row id after `since`, oldest id first, as JSON objects, and the
+    /// row id to go on from: past the iMessages too once every text message up to the newest row was sent.
     ///
     /// # Errors
     ///
@@ -126,11 +130,17 @@ impl Messages<'_> {
             "SELECT m.ROWID, {}, {}, json_object('rowid', m.ROWID, {}) FROM message m
              LEFT JOIN handle h ON h.ROWID = m.handle_id
              LEFT JOIN chat c ON c.ROWID = (SELECT min(chat_id) FROM chat_message_join WHERE message_id = m.ROWID)
-             WHERE m.ROWID > ?1 ORDER BY m.ROWID LIMIT ?2",
+             WHERE m.ROWID > ?1 AND coalesce({}, c.service_name) IN ({SERVICES}) ORDER BY m.ROWID LIMIT ?2",
             col(&message, "m", "text"),
             col(&message, "m", "attributedBody"),
-            pairs.join(", ")
+            pairs.join(", "),
+            col(&message, "m", "service"),
         );
+        let newest: i64 = tri!(copy.conn.query_row(
+            "SELECT coalesce(max(ROWID), 0) FROM message",
+            [],
+            |row| row.get(0)
+        ));
         let cap = tri!(i64::try_from(limit));
         let mut stmt = tri!(copy.conn.prepare(&sql));
         let rows = tri!(stmt.query_map(params![since, cap], |row| {
@@ -156,6 +166,9 @@ impl Messages<'_> {
             }
             out.push(value);
             cursor = rowid;
+        }
+        if out.len() < limit {
+            cursor = cursor.max(newest);
         }
         Ok((out, cursor))
     }
