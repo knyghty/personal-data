@@ -317,21 +317,29 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, bssid, channel ORDER BY ts) = 1
 -- DNS queries from AdGuard, counted per hour, client, domain and record type. Each push covers [from_ts, to_ts).
 -- reason starts with Filtered when AdGuard blocked the query; cached means it answered from its cache.
 -- client_name comes from the UniFi client table at push time and is null for devices it did not know.
--- Keep the latest push per window before unnesting: a window over every query row ran out of memory in DuckDB 1.5.
+-- Pick the latest push per window by file name and two strings first: a window over the parsed pushes, or over every
+-- query row, held them all and ran out of memory. Then parse only those files and unnest in the select list; a lateral
+-- unnest in FROM ran out of memory on its own at 1 GB.
 -- read_text and json_transform rather than read_json, which holds every file it reads parsed at once.
 CREATE OR REPLACE TABLE dns_query AS
-WITH push AS (
-  SELECT j.sent_at, j.clients, j.adguard
+WITH latest AS (
+  SELECT filename
+  FROM (SELECT filename, json_extract_string(content, '$.adguard.since') AS since,
+               json_extract_string(content, '$.sent_at') AS sent_at
+        FROM read_text('raw/network/push/**/*.json'))
+  QUALIFY row_number() OVER (PARTITION BY since ORDER BY sent_at DESC) = 1
+), push AS (
+  SELECT j.adguard.since, j.adguard."until", j.clients, unnest(j.adguard.queries) AS q
   FROM (SELECT json_transform(content, '{"sent_at": "VARCHAR", "clients": "MAP(VARCHAR, VARCHAR)",
           "adguard": {"since": "VARCHAR", "until": "VARCHAR", "raw_count": "INTEGER", "truncated": "BOOLEAN",
                       "queries": [{"client": "VARCHAR", "domain": "VARCHAR", "type": "VARCHAR", "status": "VARCHAR",
                                    "reason": "VARCHAR", "cached": "BOOLEAN", "count": "INTEGER"}]}}') AS j
-        FROM read_text('raw/network/push/**/*.json'))
-  QUALIFY row_number() OVER (PARTITION BY j.adguard.since ORDER BY j.sent_at DESC) = 1
+        FROM read_text('raw/network/push/**/*.json')
+        WHERE filename IN (SELECT filename FROM latest))
 )
-SELECT adguard.since::TIMESTAMPTZ AS from_ts, adguard."until"::TIMESTAMPTZ AS to_ts, q.client AS client_ip,
+SELECT since::TIMESTAMPTZ AS from_ts, "until"::TIMESTAMPTZ AS to_ts, q.client AS client_ip,
        clients[q.client] AS client_name, q.domain, q.type AS record_type, q.status, q.reason, q.cached, q.count
-FROM push, unnest(adguard.queries) AS t(q);
+FROM push;
 
 -- Weather ------------------------------------------------------------------------
 
