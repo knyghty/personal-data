@@ -319,7 +319,8 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, bssid, channel ORDER BY ts) = 1
 -- client_name comes from the UniFi client table at push time and is null for devices it did not know.
 -- Pick the latest push per window by file name and two strings first: a window over the parsed pushes, or over every
 -- query row, held them all and ran out of memory. Then parse only those files and unnest in the select list; a lateral
--- unnest in FROM ran out of memory on its own at 1 GB.
+-- unnest in FROM ran out of memory on its own at 1 GB. Filter the files with a list: a semi join on filename held every
+-- file's content.
 -- read_text and json_transform rather than read_json, which holds every file it reads parsed at once.
 CREATE OR REPLACE TABLE dns_query AS
 WITH latest AS (
@@ -335,7 +336,7 @@ WITH latest AS (
                       "queries": [{"client": "VARCHAR", "domain": "VARCHAR", "type": "VARCHAR", "status": "VARCHAR",
                                    "reason": "VARCHAR", "cached": "BOOLEAN", "count": "INTEGER"}]}}') AS j
         FROM read_text('raw/network/push/**/*.json')
-        WHERE filename IN (SELECT filename FROM latest))
+        WHERE list_contains((SELECT list(filename) FROM latest), filename))
 )
 SELECT since::TIMESTAMPTZ AS from_ts, "until"::TIMESTAMPTZ AS to_ts, q.client AS client_ip,
        clients[q.client] AS client_name, q.domain, q.type AS record_type, q.status, q.reason, q.cached, q.count
