@@ -20,8 +20,10 @@ use serde_json::value::RawValue;
 use tracing::{info, warn};
 
 use super::Source;
+use super::home_assistant::Ha;
 use crate::app::App;
 use crate::storage::{self, File};
+use crate::tri;
 
 #[cfg(test)]
 mod tests;
@@ -32,8 +34,11 @@ const LAST_RECEIVED: &str = "apple_health/last_received";
 const MAIN: &str = "personal-data-sync-health";
 /// Largest part of a metrics push, in bytes of points; `DuckDB` reads at most 64 MB a file and GitHub 100 MB a blob.
 const PART_BYTES: usize = if cfg!(test) { 200 } else { 16 << 20 };
-/// Raise an error when the `MAIN` automation has pushed nothing for this long.
-const STALE_AFTER: Duration = Duration::hours(24);
+/// Store key of the last push time a stale alert went to the phone for, so each stop alerts once.
+const ALERTED_FOR: &str = "apple_health/alerted_for";
+/// Raise an error, and tell the phone, when the `MAIN` automation has pushed nothing for this long. The phone pushes
+/// only while unlocked, so the usual overnight gap is 11 to 15 hours; 16 hours is past that but still the same morning.
+const STALE_AFTER: Duration = Duration::hours(16);
 
 /// The phone's Health Auto Export pushes, stored one file each.
 pub(super) struct AppleHealth;
@@ -44,11 +49,15 @@ impl Source for AppleHealth {
         Ok(())
     }
 
-    /// Nothing to pull. Fail when `MAIN` pushes stop after they started once, so the run reports it.
+    /// Nothing to pull. Fail when `MAIN` pushes stop after they started once, so the run reports it, and tell the
+    /// phone at once through `HA_NOTIFY`, since only opening Health Auto Export there makes it push again.
     async fn hourly(&self, app: &App) -> Result<()> {
         if let Some(last) = app.store.get::<DateTime<Utc>>(LAST_RECEIVED) {
             let age = Utc::now().signed_duration_since(last);
             if age > STALE_AFTER {
+                if let Err(error) = alert(app, last, age).await {
+                    warn!("apple_health: tell the phone pushes stopped: {error:#}");
+                }
                 bail!(
                     "no push from the phone's {MAIN} automation for {} hours, last at {last}",
                     age.num_hours()
@@ -241,4 +250,28 @@ pub(super) fn push_reply(source: &str, path: &str, committed: &Result<Option<Str
             (StatusCode::BAD_GATEWAY, format!("commit failed: {error:#}")).into_response()
         }
     }
+}
+
+/// Tell the phone through `HA_NOTIFY`, once per stop, that `MAIN` stopped pushing. Without a notify service it does
+/// nothing.
+#[expect(clippy::single_call_fn, reason = "keeps the hourly check short")]
+async fn alert(app: &App, last: DateTime<Utc>, age: Duration) -> Result<()> {
+    let (Some(ha), Some(service)) = (Ha::new(app), app.cfg.ha_notify.as_deref()) else {
+        return Ok(());
+    };
+    if app.store.get::<DateTime<Utc>>(ALERTED_FOR) == Some(last) {
+        return Ok(());
+    }
+    let text = format!(
+        "No health data from this iPhone for {} hours (last at {} UTC). Open Health Auto Export to sync it.",
+        age.num_hours(),
+        last.format("%a %-d %b %H:%M")
+    );
+    tri!(
+        ha.notify(service, "Apple Health stopped syncing", &text)
+            .await
+    );
+    tri!(app.store.set(ALERTED_FOR, &last));
+    info!("apple_health: told {service} that pushes stopped");
+    Ok(())
 }

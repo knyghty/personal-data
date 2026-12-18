@@ -198,3 +198,81 @@ async fn stores_non_json_as_text() -> Result<()> {
     );
     Ok(())
 }
+
+/// Pushes stopped past `STALE_AFTER`: the hourly job fails every run, and the phone is told once per stop.
+#[tokio::test]
+async fn tells_the_phone_once_when_pushes_stop() -> Result<()> {
+    use axum::Router;
+    use axum::extract::State;
+    use axum::routing::post;
+    use std::sync::Mutex;
+
+    type Told = Arc<Mutex<Vec<Value>>>;
+    let told: Told = Arc::default();
+    let ha = Router::new()
+        .route(
+            "/api/services/notify/mobile_app_test",
+            post(
+                async |State(sent): State<Told>, axum::Json(body): axum::Json<Value>| {
+                    sent.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(body);
+                    axum::Json(json!([]))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&told));
+    let ha_url = testing::serve(ha).await;
+    let (github, _recorded) = testing::fake_github().await;
+    let app = testing::app_with(&github, |cfg| {
+        cfg.ha_notify = Some("mobile_app_test".into());
+        cfg.ha_token = Some("ha-token".into());
+        cfg.ha_url = Some(ha_url);
+    });
+    let source = AppleHealth;
+
+    let fresh = Utc::now() - chrono::Duration::hours(15);
+    tri!(app.store.set(LAST_RECEIVED, &fresh));
+    ensure!(
+        source.hourly(&app).await.is_ok(),
+        "15 hours is a normal night"
+    );
+
+    let stale = Utc::now() - chrono::Duration::hours(17);
+    tri!(app.store.set(LAST_RECEIVED, &stale));
+    for run in 1_u32..=2 {
+        let failed = source.hourly(&app).await.err().map(|err| err.to_string());
+        ensure!(
+            failed
+                .as_deref()
+                .is_some_and(|err| err.starts_with(&format!(
+                    "no push from the phone's {MAIN} automation for 17 hours"
+                ))),
+            "run {run} fails: {failed:?}"
+        );
+    }
+    let sent = told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    ensure!(sent.len() == 1, "told once, not every run: {sent:?}");
+    let body = tri!(
+        sent.first()
+            .context("one notification to the HA_NOTIFY service")
+    );
+    ensure!(
+        body.get("message")
+            .and_then(Value::as_str)
+            .is_some_and(
+                |text| text.contains("for 17 hours") && text.contains("Open Health Auto Export")
+            ),
+        "says how long and what to do: {body}"
+    );
+
+    // A push, then a new stop, alerts again.
+    let later = Utc::now() - chrono::Duration::hours(18);
+    tri!(app.store.set(LAST_RECEIVED, &later));
+    ensure!(source.hourly(&app).await.is_err(), "the new stop fails");
+    ensure!(
+        told.lock().unwrap_or_else(PoisonError::into_inner).len() == 2,
+        "a new stop is told again"
+    );
+    Ok(())
+}
