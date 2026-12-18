@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use chrono::NaiveDate;
 use serde_json::{Value, json};
 
-use super::{Offers, SEEN_KEY, Source as _, WATCHLIST};
+use super::{ALERT_BYTES, Offer, Offers, SEEN_KEY, Source as _, WATCHLIST};
 use crate::app::App;
 use crate::testing::{self, NETWORK};
 use crate::tri;
@@ -310,5 +310,51 @@ async fn pulls_each_retailer_once_and_keeps_what_succeeded() -> Result<()> {
         testing::lock(&fixed.recorded).commit_messages.len() == 1 && sent(&fixed.told).len() == 1,
         "a second run files and tells nothing new"
     );
+    Ok(())
+}
+
+/// A new week with many matches still makes an alert that fits a push: one line per label with its cheapest offer,
+/// then a count of the labels left out. A few matches keep one line per offer.
+#[test]
+fn a_big_week_fits_one_push() -> Result<()> {
+    let today = tri!(NaiveDate::from_ymd_opt(2026, 12, 18).context("date"));
+    let offers: Vec<Offer> = (0_u32..300_u32)
+        .map(|number| Offer {
+            id: format!("ah_{number}"),
+            image: None,
+            name: format!("AH Excellent Gerookte zalm met een heel lange naam nummer {number}"),
+            original_price: Some(9.99_f64),
+            price: Some(f64::from(number).mul_add(0.01_f64, 2.0_f64)),
+            quality: None,
+            store: "albert_heijn".to_owned(),
+            url: String::new(),
+            valid_from: NaiveDate::from_ymd_opt(2026, 12, 21),
+            valid_until: NaiveDate::from_ymd_opt(2026, 12, 27),
+        })
+        .collect();
+    let labels: Vec<String> = (0_u32..60_u32)
+        .map(|number| format!("Label {number}"))
+        .collect();
+    let matched: Vec<(&str, &Offer)> = offers
+        .iter()
+        .zip(labels.iter().cycle())
+        .map(|(offer, label)| (label.as_str(), offer))
+        .collect();
+    let text = Offer::alert(&matched, today);
+    ensure!(text.len() <= ALERT_BYTES, "{} bytes", text.len());
+    let first = text.lines().next().unwrap_or_default();
+    ensure!(
+        first.starts_with(
+            "Label 0: AH Excellent Gerookte zalm met een heel lange naam nummer 0 \u{20ac}2.00"
+        ) && first.ends_with("(+4 andere)")
+            && text
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("en nog ")),
+        "{text}"
+    );
+
+    let few = Offer::alert(tri!(matched.get(..2_usize).context("two")), today);
+    ensure!(few.lines().count() == 2 && !few.contains("andere"), "{few}");
     Ok(())
 }
