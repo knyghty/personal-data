@@ -37,6 +37,9 @@ use crate::app::App;
 use crate::storage::{self, File};
 use crate::tri;
 
+/// Most bytes of alert text. Apple's push service refuses a payload over 4 KB, and Home Assistant's relay adds the
+/// title and its own fields, so a new week's 50 matches sent one per line never reached the phone.
+const ALERT_BYTES: usize = 2500;
 /// Days an expired offer's id stays in the seen set, so a store that lists it a little longer does not re-add it.
 const GRACE_DAYS: u64 = 7;
 /// Pages per retailer per run, a cap against a list that never ends.
@@ -123,6 +126,63 @@ struct WatchEntry {
 }
 
 impl Offer {
+    /// The alert text for the matched offers, each with its watch label: one line per offer when that fits in
+    /// `ALERT_BYTES`, else one line per label with its cheapest offer and how many others it has, cut with a count
+    /// of the labels left out.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::single_call_fn, reason = "tested on its own")
+    )]
+    fn alert(matched: &[(&str, &Self)], today: NaiveDate) -> String {
+        let lines: Vec<String> = matched
+            .iter()
+            .map(|&(label, offer)| offer.line(label, today))
+            .collect();
+        let all = lines.join("\n");
+        if all.len() <= ALERT_BYTES {
+            return all;
+        }
+        let mut labels: Vec<(&str, Vec<&Self>)> = Vec::new();
+        for &(label, offer) in matched {
+            if let Some(entry) = labels.iter_mut().find(|entry| entry.0 == label) {
+                entry.1.push(offer);
+            } else {
+                labels.push((label, vec![offer]));
+            }
+        }
+        let grouped: Vec<String> = labels
+            .iter()
+            .filter_map(|entry| {
+                let (label, offers) = (entry.0, &entry.1);
+                let lowest = offers.iter().copied().min_by(|one, two| {
+                    one.price
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&two.price.unwrap_or(f64::INFINITY))
+                });
+                let Some(cheapest) = lowest else {
+                    return None;
+                };
+                let line = cheapest.line(label, today);
+                Some(match offers.len().saturating_sub(1) {
+                    0 => line,
+                    others => format!("{line} (+{others} andere)"),
+                })
+            })
+            .collect();
+        let mut text = String::new();
+        for (shown, line) in grouped.iter().enumerate() {
+            let more = format!("en nog {} meer", grouped.len().saturating_sub(shown));
+            let room = ALERT_BYTES.saturating_sub(more.len().saturating_add(1));
+            if text.len().saturating_add(line.len()) >= room {
+                text.push_str(&more);
+                break;
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.trim_end().to_owned()
+    }
+
     /// The alert line: label, name, price, old price, store, and the dates when it starts after `today` or ends.
     fn line(&self, label: &str, today: NaiveDate) -> String {
         let price = match (self.price, self.original_price) {
@@ -298,34 +358,35 @@ impl Pull<'_> {
     /// Send one notification for the new offers that match the watch list, when a notify service is configured.
     async fn alert(&self, watch: &[Watch]) -> Result<()> {
         let today = self.now.date_naive();
-        let lines: Vec<String> = self
+        let matched: Vec<(&str, &Offer)> = self
             .new
             .iter()
             .filter_map(|offer| {
                 watch
                     .iter()
                     .find(|item| item.matches(offer))
-                    .map(|item| offer.line(&item.label, today))
+                    .map(|item| (item.label.as_str(), offer))
             })
             .collect();
-        if lines.is_empty() {
+        if matched.is_empty() {
             return Ok(());
         }
+        let text = Offer::alert(&matched, today);
         let (Some(ha), Some(service)) = (Ha::new(self.app), self.app.cfg.ha_notify.as_deref())
         else {
             info!(
                 "offers: {} watched offers, no HA_NOTIFY service to tell",
-                lines.len()
+                matched.len()
             );
             return Ok(());
         };
-        let title = if lines.len() == 1 {
+        let title = if matched.len() == 1 {
             "1 aanbieding van je lijst".to_owned()
         } else {
-            format!("{} aanbiedingen van je lijst", lines.len())
+            format!("{} aanbiedingen van je lijst", matched.len())
         };
-        tri!(ha.notify(service, &title, &lines.join("\n")).await);
-        info!("offers: told {service} about {} offers", lines.len());
+        tri!(ha.notify(service, &title, &text).await);
+        info!("offers: told {service} about {} offers", matched.len());
         Ok(())
     }
 
