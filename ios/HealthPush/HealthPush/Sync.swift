@@ -3,7 +3,8 @@ import UIKit
 
 /// Observes every type in `Types`, and on each HealthKit wake sends what was added or deleted since the last
 /// accepted push. Every wake is sent, even with no samples, so the push log shows how often iOS woke the app.
-final class Sync: ObservableObject {
+/// `@unchecked Sendable`: the push state is touched only on `queue`, and `entries` only on the main queue.
+final class Sync: ObservableObject, @unchecked Sendable {
     static let shared = Sync()
 
     let store = HKHealthStore()
