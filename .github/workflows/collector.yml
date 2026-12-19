@@ -34,6 +34,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: collector
+          # Pull requests read main's cache; only main writes one.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo doc --no-deps --document-private-items
@@ -41,8 +43,31 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo test
 
+  # The release binary, built beside the tests with cached dependencies. Fly's remote builder often starts with an
+  # empty cache and then compiles every dependency again, which took most of a deploy.
+  build:
+    if: github.event_name == 'push'
+    # Pinned: the binary links this release's glibc, which must not be newer than the one in Dockerfile.ci's image.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: collector
+          filter: blob:none
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: collector
+          key: release
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: collector
+          path: collector/target/release/collector
+          retention-days: 1
+
   deploy:
-    needs: test
+    needs: [test, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: production
@@ -52,7 +77,12 @@ jobs:
           sparse-checkout: collector
           filter: blob:none
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only --ha=false
+      - uses: actions/download-artifact@v4
+        with:
+          name: collector
+          path: collector/ci-bin
+      # The image only wraps the binary, so it is built on this runner: no wait for a remote builder.
+      - run: chmod +x ci-bin/collector && flyctl deploy --local-only --dockerfile Dockerfile.ci --ha=false
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Smoke run
