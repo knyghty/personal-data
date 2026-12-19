@@ -9,7 +9,6 @@ raw/<source>/<type>/YYYY/MM/DD/<timestamp>[-suffix].json.gz   in the bucket
 collector/   the service (Rust, runs on Fly.io)
 duckdb/      the query server and the table definitions (Python, runs on Fly.io)
 mac/         the Mac helper (Rust, runs on the Mac)
-ios/         Health Push, a test iPhone app for HealthKit background delivery (Swift)
 ```
 
 The repository holds code only. Files are never rewritten. Pulled data is wrapped as `{"fetched_at", "request", "response"}`, where `response` is the API reply verbatim. Apple Health and screen time pushes are stored exactly as received, with no wrapper. Windowed pulls (Home Assistant history, Withings sleep) are named by the start of the window. Pushes and snapshots are named by the time of receipt.
@@ -174,29 +173,7 @@ To backfill, run a manual export per data type from the app with the same URL an
 
 #### Health Push (test)
 
-Health Auto Export runs when iOS grants it Background App Refresh, and its pushes sometimes stop for days. `ios/HealthPush` is a small iPhone app that tests HealthKit background delivery instead: HealthKit wakes the app when new samples are saved, once the phone is unlocked. On every wake it sends the samples added or deleted since its last accepted push to the same endpoint, with header `automation-name: healthpush`, so they land in `raw/apple_health/healthpush/`. It sends a wake with no samples too, so the file times show how often iOS woke it. No table reads that folder yet.
-
-To install it:
-
-1. Open `ios/HealthPush/HealthPush.xcodeproj` in Xcode. Under Settings > Accounts add your Apple ID. A free account works; the app then stops opening after 7 days, until Xcode installs it again.
-2. In the HealthPush target, under Signing & Capabilities, pick your team. If the bundle id `com.knyghty.healthpush` is taken, change it.
-3. Connect the iPhone, turn on Developer Mode (Settings > Privacy & Security), pick it as the run destination and press Run. On the phone, trust the developer under Settings > General > VPN & Device Management.
-4. In the app, paste the URL and `APPLE_HEALTH_SECRET`, tap Allow Health access and allow all types, then Sync now. The log in the app shows each wake.
-
-Don't swipe the app away in the app switcher: iOS then stops waking it until it is opened again.
-
-To compare wakes with Health Auto Export:
-
-```sql
-SELECT regexp_extract(file, 'apple_health/([^/]+)/', 1) AS automation,
-       count(*) AS pushes,
-       max(strptime(regexp_extract(file, '(\d{8}T\d{6})'), '%Y%m%dT%H%M%S')) AS last_push
-FROM glob('raw/apple_health/*/**')
-WHERE file SIMILAR TO '.*/(healthpush|personal-data-sync-health)/.*'
-GROUP BY ALL
-```
-
-`.github/workflows/ios.yml` builds the app for the simulator on every change under `ios/`.
+Health Auto Export runs when iOS grants it Background App Refresh, and its pushes sometimes stop for days. Health Push, a test iPhone app in its own repository, uses HealthKit background delivery instead. It posts every wake to the same endpoint with header `automation-name: healthpush`, so its files land in `raw/apple_health/healthpush/`. No table reads that folder yet.
 
 ### Screen time
 
