@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::{AppleHealth, LAST_RECEIVED, MAIN};
+use super::{AppleHealth, HEALTH_PUSH, LAST_RECEIVED, MAIN};
 use crate::app::App;
 use crate::sources::Source as _;
 use crate::testing::{self, APPLE};
@@ -273,6 +273,32 @@ async fn tells_the_phone_once_when_pushes_stop() -> Result<()> {
     ensure!(
         told.lock().unwrap_or_else(PoisonError::into_inner).len() == 2,
         "a new stop is told again"
+    );
+
+    // Health Push is watched on its own: its stop names it and the app to open.
+    tri!(app.store.set(LAST_RECEIVED, &Utc::now()));
+    tri!(
+        app.store
+            .set("apple_health/last_received/healthpush", &stale)
+    );
+    let failed = source.hourly(&app).await.err().map(|err| err.to_string());
+    ensure!(
+        failed
+            .as_deref()
+            .is_some_and(|err| err.starts_with(&format!(
+                "no push from the phone's {HEALTH_PUSH} automation for 17 hours"
+            ))),
+        "a Health Push stop fails the run: {failed:?}"
+    );
+    let all_sent = told.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    ensure!(
+        all_sent.len() == 3
+            && all_sent
+                .last()
+                .and_then(|last| last.get("message"))
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Open Health Push")),
+        "tells the phone to open Health Push: {all_sent:?}"
     );
     Ok(())
 }

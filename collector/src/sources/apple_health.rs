@@ -32,16 +32,47 @@ mod tests;
 const LAST_RECEIVED: &str = "apple_health/last_received";
 /// Slug of the automation that pushes the metrics every day; the workout and nutrition ones push only some days.
 const MAIN: &str = "personal-data-sync-health";
+/// Name the Health Push test app sends as its automation; `HealthKit` wakes it for new samples.
+const HEALTH_PUSH: &str = "healthpush";
 /// Largest part of a metrics push, in bytes of points; `DuckDB` reads at most 64 MB a file and GitHub 100 MB a blob.
 const PART_BYTES: usize = if cfg!(test) { 200 } else { 16 << 20 };
 /// Store key of the last push time a stale alert went to the phone for, so each stop alerts once.
 const ALERTED_FOR: &str = "apple_health/alerted_for";
-/// Raise an error, and tell the phone, when the `MAIN` automation has pushed nothing for this long. The phone pushes
+
+/// Every pusher that is watched for stops. `MAIN` keeps its original store keys.
+const WATCHED: [Watched; 2] = [
+    Watched {
+        alerted_for: ALERTED_FOR,
+        app: "Health Auto Export",
+        kind: MAIN,
+        last_received: LAST_RECEIVED,
+    },
+    Watched {
+        alerted_for: "apple_health/alerted_for/healthpush",
+        app: "Health Push",
+        kind: HEALTH_PUSH,
+        last_received: "apple_health/last_received/healthpush",
+    },
+];
+
+/// Raise an error, and tell the phone, when a `WATCHED` pusher has sent nothing for this long. The phone pushes
 /// only while unlocked, so the usual overnight gap is 11 to 15 hours; 16 hours is past that but still the same morning.
 const STALE_AFTER: Duration = Duration::hours(16);
 
 /// The phone's Health Auto Export pushes, stored one file each.
 pub(super) struct AppleHealth;
+
+/// A pusher whose stops are alerted: its automation name, the app to open, and its store keys.
+struct Watched {
+    /// Store key of the last push time an alert went out for.
+    alerted_for: &'static str,
+    /// The iPhone app that sends them, named in the alert.
+    app: &'static str,
+    /// The `automation-name` slug its pushes carry.
+    kind: &'static str,
+    /// Store key of its last accepted push.
+    last_received: &'static str,
+}
 
 #[async_trait]
 impl Source for AppleHealth {
@@ -49,20 +80,31 @@ impl Source for AppleHealth {
         Ok(())
     }
 
-    /// Nothing to pull. Fail when `MAIN` pushes stop after they started once, so the run reports it, and tell the
-    /// phone at once through `HA_NOTIFY`, since only opening Health Auto Export there makes it push again.
+    /// Nothing to pull. Fail when a `WATCHED` pusher stops after it started once, so the run reports it, and tell
+    /// the phone at once through `HA_NOTIFY`, since only opening that app there makes it push again.
     async fn hourly(&self, app: &App) -> Result<()> {
-        if let Some(last) = app.store.get::<DateTime<Utc>>(LAST_RECEIVED) {
+        let mut stopped = Vec::new();
+        for watched in &WATCHED {
+            let Some(last) = app.store.get::<DateTime<Utc>>(watched.last_received) else {
+                continue;
+            };
             let age = Utc::now().signed_duration_since(last);
             if age > STALE_AFTER {
-                if let Err(error) = alert(app, last, age).await {
-                    warn!("apple_health: tell the phone pushes stopped: {error:#}");
+                if let Err(error) = alert(app, watched, last, age).await {
+                    warn!(
+                        "apple_health: tell the phone {} stopped: {error:#}",
+                        watched.app
+                    );
                 }
-                bail!(
-                    "no push from the phone's {MAIN} automation for {} hours, last at {last}",
+                stopped.push(format!(
+                    "no push from the phone's {} automation for {} hours, last at {last}",
+                    watched.kind,
                     age.num_hours()
-                );
+                ));
             }
+        }
+        if !stopped.is_empty() {
+            bail!("{}", stopped.join("; "));
         }
         Ok(())
     }
@@ -144,8 +186,8 @@ impl Source for AppleHealth {
                 let message = format!("apple_health: {kind} ({bytes} bytes)");
                 let committed = app.save(&files, &message).await;
                 if committed.is_ok()
-                    && kind == MAIN
-                    && let Err(error) = app.store.set(LAST_RECEIVED, &now)
+                    && let Some(watched) = WATCHED.iter().find(|watched| watched.kind == kind)
+                    && let Err(error) = app.store.set(watched.last_received, &now)
                 {
                     warn!("apple_health: store last_received: {error:#}");
                 }
@@ -252,26 +294,28 @@ pub(super) fn push_reply(source: &str, path: &str, committed: &Result<Option<Str
     }
 }
 
-/// Tell the phone through `HA_NOTIFY`, once per stop, that `MAIN` stopped pushing. Without a notify service it does
+/// Tell the phone through `HA_NOTIFY`, once per stop, that `watched` stopped pushing. Without a notify service it does
 /// nothing.
 #[expect(clippy::single_call_fn, reason = "keeps the hourly check short")]
-async fn alert(app: &App, last: DateTime<Utc>, age: Duration) -> Result<()> {
+async fn alert(app: &App, watched: &Watched, last: DateTime<Utc>, age: Duration) -> Result<()> {
     let (Some(ha), Some(service)) = (Ha::new(app), app.cfg.ha_notify.as_deref()) else {
         return Ok(());
     };
-    if app.store.get::<DateTime<Utc>>(ALERTED_FOR) == Some(last) {
+    if app.store.get::<DateTime<Utc>>(watched.alerted_for) == Some(last) {
         return Ok(());
     }
     let text = format!(
-        "No health data from this iPhone for {} hours (last at {} UTC). Open Health Auto Export to sync it.",
+        "No health data from {} on this iPhone for {} hours (last at {} UTC). Open {} to sync it.",
+        watched.app,
         age.num_hours(),
-        last.format("%a %-d %b %H:%M")
+        last.format("%a %-d %b %H:%M"),
+        watched.app
     );
     tri!(
-        ha.notify(service, "Apple Health stopped syncing", &text)
+        ha.notify(service, &format!("{} stopped syncing", watched.app), &text)
             .await
     );
-    tri!(app.store.set(ALERTED_FOR, &last));
-    info!("apple_health: told {service} that pushes stopped");
+    tri!(app.store.set(watched.alerted_for, &last));
+    info!("apple_health: told {service} that {} stopped", watched.app);
     Ok(())
 }
