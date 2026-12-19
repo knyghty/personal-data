@@ -12,9 +12,9 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status)."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size."
         type: choice
-        options: [status, start, restart, memory, vm, rollback]
+        options: [status, start, restart, memory, vm, rollback, gzip-size]
       arg:
         description: Argument of memory, vm or rollback
         required: false
@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: ${{ inputs.op }} ${{ inputs.app }} ${{ inputs.arg }}
         env:
@@ -78,5 +79,15 @@ jobs:
               [ -n "$image" ] && [ "$image" != null ] || { echo "no image for release $ARG"; exit 1; }
               for id in $(machines); do flyctl machine update "$id" -a "$app" --image "$image" --yes; done
               flyctl status -a "$app"
+              ;;
+            gzip-size)
+              # Sizes only, per source: what the data would take gzipped, for planning backups. Pinging /health
+              # keeps the server from stopping the machine while the script runs.
+              [ "$APP_NAME" = query-server ] || { echo "gzip-size is for query-server"; exit 1; }
+              while true; do curl -fsS -o /dev/null "https://$app.fly.dev/health" || true; sleep 10; done &
+              sleep 20
+              code=$(base64 -w0 .github/scripts/gzip_sizes.py)
+              flyctl ssh console -a "$app" -C "uv run --no-project --with zstandard python -c \"import base64; exec(base64.b64decode('$code'))\""
+              kill %1
               ;;
           esac
