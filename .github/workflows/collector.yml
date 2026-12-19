@@ -81,10 +81,18 @@ jobs:
         with:
           name: collector
           path: collector/ci-bin
-      # The image only wraps the binary, so it is built on this runner: no wait for a remote builder.
-      - run: chmod +x ci-bin/collector && flyctl deploy --local-only --dockerfile Dockerfile.ci --ha=false
+      # The image only wraps the binary, so it is built and pushed from this runner: no wait for a remote builder.
+      # Built with docker and deployed by name, because `flyctl deploy --dockerfile` still built fly.toml's Dockerfile.
+      - name: Build, push and deploy the image
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          IMAGE: registry.fly.io/glimmering-voice-610:ci-${{ github.sha }}
+        run: |
+          chmod +x ci-bin/collector
+          docker build -f Dockerfile.ci -t "$IMAGE" .
+          flyctl auth docker
+          docker push "$IMAGE"
+          flyctl deploy --image "$IMAGE" --ha=false
       - name: Smoke run
         env:
           ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
