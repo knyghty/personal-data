@@ -5,7 +5,7 @@ name: ci-failure
 # this path end to end. The repo is public, so the payload holds names and links only, never log text.
 on:
   workflow_run:
-    workflows: [collector, query-server, mac, ios, fly-ops, ci-drill]
+    workflows: [collector, query-server, mac, fly-ops, ci-drill]
     types: [completed]
 
 permissions:
