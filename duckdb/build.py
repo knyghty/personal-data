@@ -11,6 +11,7 @@ A statement marked `-- incremental: <glob> ...` reads `$files`, batches of files
 to its table; it starts over when the query changes, while a changed glob list only reads the new files. With
 `-- merge: <column>, ...` as well, a row whose key is already in the table replaces the old row instead. A table
 marked `-- partition: <expr>, ...` is created empty, partitioned by those expressions, and then filled.
+`-- option: <name> <value>` sets a DuckLake option on the table, such as target_file_size, before the daily merge.
 Every other table is rebuilt only when its statement changed, the files its globs match changed, or a table it
 reads was rebuilt in this run. A statement that reads no files and no tables runs every time.
 
@@ -52,6 +53,7 @@ PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
 PARTITION = re.compile(r"^-- partition: (.+)$", re.M)
 MERGE = re.compile(r"^-- merge: (.+)$", re.M)
+OPTION = re.compile(r"^-- option: (\w+) (\S+)$", re.M)
 CREATE = re.compile(r"CREATE OR REPLACE TABLE (\S+) AS\s+(.*)", re.S)
 COMMENT = re.compile(r"^COMMENT ON TABLE (\S+) IS", re.M)
 GLOB = re.compile(r"'((?:raw|duckdb)/[^']+)'")
@@ -329,6 +331,7 @@ def build() -> tuple[int, int]:
     definitions: dict[str, str] = {}  # their statements, with those of the variables and macros they use
     rebuilt: set[str] = set()
     failed: list[str] = []
+    options: dict[str, list[tuple[str, str]]] = {}  # DuckLake options of tables, from `-- option:` lines
     with open(SQL) as f:
         sql = f.read()
     # Each statement's own peak, with the peak reset before it (Linux): the table that needs the memory shows as itself
@@ -402,6 +405,8 @@ def build() -> tuple[int, int]:
             con.execute("SET preserve_insertion_order = false")
         if create_m and name:
             tables.append(name)
+            if found := OPTION.findall(stmt):
+                options[name] = found
         stmt_peak = telemetry.peak_since_reset_mb()
         peak = max(peak, stmt_peak)
         if span:
@@ -418,7 +423,7 @@ def build() -> tuple[int, int]:
     telemetry.reset_peak()
     compact_started = time.monotonic()
     with sentry_sdk.start_span(op="build.compact", name="compact") as span:
-        if error := compact(con, state):
+        if error := compact(con, state, options):
             failed.append(error)
             print(error, file=sys.stderr)
             span.set_status("internal_error")
@@ -449,7 +454,7 @@ def merge_due(last: float | None, now: float) -> bool:
     return last < start
 
 
-def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
+def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, list[tuple[str, str]]]) -> str | None:
     """After every build, expire snapshots older than an hour; once a day, also merge small files and delete the
     files nothing lists. Returns the error of a merge that failed, as a line for the build's failures.
 
@@ -471,6 +476,13 @@ def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
     # rewrites data that is fine as it is, and holds the most memory of anything in the build.
     size = f", max_file_size => {int(COMPACT_MAX_FILE_SIZE)}" if COMPACT_MAX_FILE_SIZE else ""
     errors = []
+    for name, pairs in options.items():
+        schema, table = name.split(".") if "." in name else ("main", name)
+        for key, value in pairs:
+            try:
+                con.execute(f"CALL lake.set_option('{key}', '{value}', schema => '{schema}', table_name => '{table}')")
+            except duckdb.Error as e:
+                errors.append(f"{name}: option {key}: {str(e).splitlines()[0]}")
     try:
         if COMPACT_MEMORY_LIMIT:
             con.execute(f"SET memory_limit = '{COMPACT_MEMORY_LIMIT}'")
