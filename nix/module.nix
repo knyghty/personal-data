@@ -138,6 +138,14 @@ in
         HOME = "${dir}/query";
         RELEASE = release;
         MALLOC_ARENA_MAX = "2";
+        # As on Fly; see duckdb/fly.toml for why.
+        DUCKDB_MEMORY_LIMIT = "1GB";
+        DUCKDB_THREADS = "2";
+        DUCKDB_BUILD_MEMORY_LIMIT = "512MB";
+        DUCKDB_BUILD_THREADS = "1";
+        DUCKDB_COMPACT_MEMORY_LIMIT = "512MB";
+        COMPACT_HOUR_UTC = "20";
+        SENTRY_AGENT_HINTS = "0";
       }
       // cfg.query.settings;
       serviceConfig = hardening // {
@@ -171,6 +179,15 @@ in
         PUBLIC_URL = "https://${cfg.collector.host}";
         RELEASE = release;
         RUST_LOG = "info";
+        # As on Fly; see collector/fly.toml.
+        GITHUB_REPO = "knyghty/personal-data";
+        GITHUB_BRANCH = "main";
+        GITHUB_USER = "knyghty";
+        HA_BACKFILL_DAYS = "10";
+        HA_STATS_BACKFILL_DAYS = "365";
+        LASTFM_USER = "knyghty";
+        LISTENBRAINZ_USER = "wynn373";
+        IBKR_FLEX_QUERY_ID = "1733199";
       }
       // cfg.collector.settings;
       serviceConfig = hardening // {
