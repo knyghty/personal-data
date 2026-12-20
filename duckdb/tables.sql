@@ -1725,7 +1725,9 @@ WHERE w.video_id IS NOT NULL;
 -- Measured station weather, validated, about two days behind. Values come in tenths (0.1 °C, 0.1 m/s, 0.1 mm,
 -- 0.1 h, 0.1 hPa); -1 for rain or sunshine means less than 0.05. The newest copy of each hour or day wins.
 -- Typed columns rather than JSON: generic JSON for a few hundred thousand hours runs the build out of memory.
--- read_text and json_transform rather than read_json, which holds a read buffer per file and ran out of 512 MB.
+-- read_text and json_transform rather than read_json, which holds a read buffer per file, and the newest copy as the
+-- first row of each hour in one sort, like apple_sample: DISTINCT ON kept every column's rows for every hour in
+-- memory and ran out of 512 MB.
 CREATE OR REPLACE TABLE knmi_hourly AS
 -- The alias is k: names ignore case, so r would clash with the field R.
 WITH hours AS (
@@ -1734,22 +1736,24 @@ WITH hours AS (
            "Q": "INT", "DR": "INT", "RH": "INT", "P": "INT", "VV": "INT", "N": "INT", "U": "INT", "WW": "INT",
            "IX": "INT", "M": "INT", "R": "INT", "S": "INT", "O": "INT", "Y": "INT"}]}').response) AS k, filename
   FROM read_text('raw/knmi/hourly/**/*.json')
+), v AS (
+  SELECT k.station_code AS station,
+         CASE k.station_code WHEN 240 THEN 'Schiphol' WHEN 225 THEN 'IJmuiden' WHEN 257 THEN 'Wijk aan Zee' END AS name,
+         -- hour 1 is 00:00 to 01:00 UT; ts is the end of the hour.
+         k.date::TIMESTAMPTZ + to_hours(k.hour) AS ts,
+         k.T / 10 AS temp_c, k.TD / 10 AS dew_point_c, k.U AS humidity_pct,
+         k.FH / 10 AS wind_ms, k.FF / 10 AS wind_last_10min_ms, k.FX / 10 AS gust_ms, nullif(k.DD, 990) AS wind_dir,
+         -- greatest() would turn a missing value into 0.
+         CASE WHEN k.RH < 0 THEN 0 ELSE k.RH / 10 END AS rain_mm, k.DR / 10 AS rain_duration_h,
+         CASE WHEN k.SQ < 0 THEN 0 ELSE k.SQ / 10 END AS sunshine_h,
+         k.Q AS radiation_j_cm2, k.P / 10 AS pressure_hpa, k.N AS cloud_octants, k.VV AS visibility_code,
+         k.WW AS weather_code, k.T10N / 10 AS min_temp_10cm_c,
+         k.M = 1 AS fog, k.R = 1 AS rain, k.S = 1 AS snow, k.O = 1 AS thunder, k.Y = 1 AS ice, filename
+  FROM hours
 )
-SELECT DISTINCT ON (station, ts)
-       k.station_code AS station,
-       CASE k.station_code WHEN 240 THEN 'Schiphol' WHEN 225 THEN 'IJmuiden' WHEN 257 THEN 'Wijk aan Zee' END AS name,
-       -- hour 1 is 00:00 to 01:00 UT; ts is the end of the hour.
-       k.date::TIMESTAMPTZ + to_hours(k.hour) AS ts,
-       k.T / 10 AS temp_c, k.TD / 10 AS dew_point_c, k.U AS humidity_pct,
-       k.FH / 10 AS wind_ms, k.FF / 10 AS wind_last_10min_ms, k.FX / 10 AS gust_ms, nullif(k.DD, 990) AS wind_dir,
-       -- greatest() would turn a missing value into 0.
-       CASE WHEN k.RH < 0 THEN 0 ELSE k.RH / 10 END AS rain_mm, k.DR / 10 AS rain_duration_h,
-       CASE WHEN k.SQ < 0 THEN 0 ELSE k.SQ / 10 END AS sunshine_h,
-       k.Q AS radiation_j_cm2, k.P / 10 AS pressure_hpa, k.N AS cloud_octants, k.VV AS visibility_code,
-       k.WW AS weather_code, k.T10N / 10 AS min_temp_10cm_c,
-       k.M = 1 AS fog, k.R = 1 AS rain, k.S = 1 AS snow, k.O = 1 AS thunder, k.Y = 1 AS ice
-FROM hours
-ORDER BY station, ts, filename DESC;
+SELECT * EXCLUDE (filename)
+FROM v
+QUALIFY (station, ts) IS DISTINCT FROM lag((station, ts)) OVER (ORDER BY station, ts, filename DESC);
 
 CREATE OR REPLACE TABLE knmi_daily AS
 WITH r AS (
