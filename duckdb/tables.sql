@@ -1381,8 +1381,10 @@ FROM r JOIN ah_receipt a ON a.id = r.receipt_id, unnest(r.products) AS t(p);
 
 -- build.py reads each push once, in batches, into staging.screen_time_push (one row per file, with the file name),
 -- so the tables below read that instead of parsing every push again on every build.
--- A row is a whole push, up to megabytes of JSON, and writing a Parquet file holds every row of it in memory: merged
--- into DuckLake's usual 512 MB files this table alone took the daily merge to 980 MB, so its files stay small.
+-- A row is a whole push, up to megabytes of JSON, and Parquet is written and read a row group at a time: with the
+-- usual 122,880 rows a group and 512 MB a file, the daily merge held the whole table and took 980 MB for this table
+-- alone. So its row groups and files stay small.
+-- option: parquet_row_group_size 32
 -- option: target_file_size 16MB
 -- incremental: raw/screen_time/push/**/*.json
 CREATE OR REPLACE TABLE staging.screen_time_push AS

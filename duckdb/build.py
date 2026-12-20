@@ -11,7 +11,8 @@ A statement marked `-- incremental: <glob> ...` reads `$files`, batches of files
 to its table; it starts over when the query changes, while a changed glob list only reads the new files. With
 `-- merge: <column>, ...` as well, a row whose key is already in the table replaces the old row instead. A table
 marked `-- partition: <expr>, ...` is created empty, partitioned by those expressions, and then filled.
-`-- option: <name> <value>` sets a DuckLake option on the table, such as target_file_size, before the daily merge.
+`-- option: <name> <value>` sets a DuckLake option on the table, such as target_file_size, when an incremental table is
+created and before the daily merge.
 Every other table is rebuilt only when its statement changed, the files its globs match changed, or a table it
 reads was rebuilt in this run. A statement that reads no files and no tables runs every time.
 
@@ -264,6 +265,13 @@ def create(con: duckdb.DuckDBPyConnection, stmt: str, name: str, body: str) -> N
     con.commit()
 
 
+def set_options(con: duckdb.DuckDBPyConnection, name: str, pairs: list[tuple[str, str]]) -> None:
+    """Set DuckLake options on a table that is committed."""
+    schema, table = name.split(".") if "." in name else ("main", name)
+    for key, value in pairs:
+        con.execute(f"CALL lake.set_option('{key}', '{value}', schema => '{schema}', table_name => '{table}')")
+
+
 def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) -> bool:
     """Append the files not read before. Returns whether the table changed."""
     if not (m := CREATE.search(stmt)):
@@ -288,6 +296,7 @@ def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) 
             con.execute(f"CREATE TABLE {name} AS SELECT * FROM ({query}) LIMIT 0")
             if partitioned:
                 con.execute(f"ALTER TABLE {name} SET PARTITIONED BY ({partitioned.group(1)})")
+            set_options(con, name, OPTION.findall(stmt))
         con.begin()
         if keys:
             # Later files win: a row whose key is already in the table replaces it.
@@ -476,13 +485,12 @@ def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, lis
     # rewrites data that is fine as it is, and holds the most memory of anything in the build.
     size = f", max_file_size => {int(COMPACT_MAX_FILE_SIZE)}" if COMPACT_MAX_FILE_SIZE else ""
     errors = []
+    # Again every day, for a table made before its `-- option:` lines were written.
     for name, pairs in options.items():
-        schema, table = name.split(".") if "." in name else ("main", name)
-        for key, value in pairs:
-            try:
-                con.execute(f"CALL lake.set_option('{key}', '{value}', schema => '{schema}', table_name => '{table}')")
-            except duckdb.Error as e:
-                errors.append(f"{name}: option {key}: {str(e).splitlines()[0]}")
+        try:
+            set_options(con, name, pairs)
+        except duckdb.Error as e:
+            errors.append(f"{name}: options: {str(e).splitlines()[0]}")
     try:
         if COMPACT_MEMORY_LIMIT:
             con.execute(f"SET memory_limit = '{COMPACT_MEMORY_LIMIT}'")
