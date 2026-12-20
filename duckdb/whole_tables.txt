@@ -1,0 +1,105 @@
+# Tables that read all of their source's files on every build, and why that is all right. check_tables.py (CI) fails
+# for a table in tables.sql that reads a whole source and is neither `-- incremental:` nor listed here.
+#
+# Reading whole costs memory in step with the source's size, so a table belongs here only while its source is small
+# and slow: under about 30 MB in all and 1.5 MB of new files a fortnight. Past that, make it incremental (CLAUDE.md,
+# "Memory"). One table name per line.
+
+# Home Assistant registries: every file is a whole snapshot and only the newest one is read.
+ha_entity
+ha_device
+ha_area
+
+# Exports dropped in by hand, and sources that have ended or hardly ever add a file.
+apple_music_play
+apple_tv_play
+apple_podcast_episode
+apple_purchase
+apple_subscription
+apple_app_update
+apple_app_store_search
+apple_music_library
+apple_music_favourite
+apple_game_achievement
+apple_testflight_session
+google_activity
+youtube_subscription
+youtube_comment
+youtube_playlist_video
+maps_place
+kindle_book
+kindle_annotation
+kindle_read_state
+kindle_lookup
+audible_book
+audible_listening
+audible_position
+macrofactor_food
+macrofactor_set
+macrofactor_daily
+macrofactor_program
+macrofactor_weight_goal
+blood_test
+document
+tax_figure
+mortgage_part
+seasonal_produce
+noise_map
+lastfm_scrobble
+lastfm_loved
+apple_ecg
+
+# Small sources fetched on a schedule: each added under 1.5 MB of files a fortnight when measured on 2026-12-20
+# (the largest: youtube_video 15 MB in all, github_issue_comment 8 MB, steam_achievement 8 MB).
+withings_measure
+withings_heart
+withings_ecg
+withings_sleep_night
+withings_activity_day
+withings_workout
+air_quality_station
+apple_state_of_mind
+apple_medication
+bunq_account
+bunq_request
+bunq_invoice
+degiro_product
+degiro_transaction
+degiro_cash_movement
+steam_game
+steam_playtime_hour
+steam_achievement
+steam_presence
+listenbrainz_listen
+github_event
+github_contribution_day
+github_review
+github_issue_comment
+github_issue
+github_pull_request
+github_discussion
+github_discussion_comment
+github_star
+github_gist
+github_follow
+ah_receipt
+ah_receipt_item
+youtube_video
+knmi_10min_parameter
+knmi_grid_home
+earthquake
+swimming_spot
+swimming_spot_status
+twitch_channel
+twitch_video
+twitch_follow
+twitch_subscription
+gmail_message
+moneybird_sales_invoice
+moneybird_purchase_invoice
+moneybird_financial_mutation
+moneybird_time_entry
+moneybird_contact
+ing_account
+ing_balance
+ing_transaction

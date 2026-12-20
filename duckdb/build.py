@@ -8,8 +8,11 @@ Run from the directory that holds raw/. LAKE_CATALOG is the SQLite catalog file 
 s3:// prefix for the Parquet files; readers see each table change as one snapshot, never a half-built table.
 
 A statement marked `-- incremental: <glob> ...` reads `$files`, batches of files it has not read before, and appends
-to its table; it starts over when the query changes, while a changed glob list only reads the new files. With
-`-- merge: <column>, ...` as well, a row whose key is already in the table replaces the old row instead. A table
+to its table; it starts over when the query changes, while a changed glob list only reads the new files. A second
+marker says what a row does when its key is already in the table: with `-- merge: <column>, ...` it replaces the old
+row, with `-- first: <column>, ...` it is dropped, and with `-- replace: <column>, ...` a batch first deletes every row
+that has one of its keys (`-- replace: filename`: a file's rows replace the rows read from it before). With one of
+those three, a file whose size or time changed is read again; without, a file is read once. A table
 marked `-- partition: <expr>, ...` is created empty, partitioned by those expressions, and then filled.
 `-- option: <name> <value>` sets a DuckLake option on the table, such as target_file_size, when an incremental table is
 created and before the daily merge.
@@ -54,6 +57,8 @@ PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
 PARTITION = re.compile(r"^-- partition: (.+)$", re.M)
 MERGE = re.compile(r"^-- merge: (.+)$", re.M)
+FIRST = re.compile(r"^-- first: (.+)$", re.M)
+REPLACE = re.compile(r"^-- replace: (.+)$", re.M)
 OPTION = re.compile(r"^-- option: (\w+) (\S+)$", re.M)
 CREATE = re.compile(r"CREATE OR REPLACE TABLE (\S+) AS\s+(.*)", re.S)
 COMMENT = re.compile(r"^COMMENT ON TABLE (\S+) IS", re.M)
@@ -213,6 +218,7 @@ class State:
     def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
         self.db = sqlite3.connect(STATE, timeout=60, isolation_level=None)
         self.db.execute("CREATE TABLE IF NOT EXISTS built (tbl TEXT PRIMARY KEY, digest TEXT, inputs TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS read (tbl TEXT, filename TEXT, stamp TEXT, PRIMARY KEY (tbl, filename))")
         if not self.db.execute("SELECT count(*) FROM built").fetchone()[0]:
             # First run: take over the records the lake kept.
             rows = con.execute("SELECT tbl, digest, inputs FROM staging._built").fetchall()
@@ -230,6 +236,16 @@ class State:
 
     def forget(self, tbl: str) -> None:
         self.db.execute("DELETE FROM built WHERE tbl = ?", [tbl])
+
+    def stamps(self, tbl: str) -> dict[str, str]:
+        """The size and time each file had when the incremental table `tbl` read it."""
+        return dict(self.db.execute("SELECT filename, stamp FROM read WHERE tbl = ?", [tbl]))
+
+    def stamp(self, tbl: str, files: dict[str, str]) -> None:
+        self.db.executemany("INSERT OR REPLACE INTO read VALUES (?, ?, ?)", [[tbl, f, s] for f, s in files.items()])
+
+    def unstamp(self, tbl: str) -> None:
+        self.db.execute("DELETE FROM read WHERE tbl = ?", [tbl])
 
 
 def existing(con: duckdb.DuckDBPyConnection) -> set[str]:
@@ -272,12 +288,24 @@ def set_options(con: duckdb.DuckDBPyConnection, name: str, pairs: list[tuple[str
         con.execute(f"CALL lake.set_option('{key}', '{value}', schema => '{schema}', table_name => '{table}')")
 
 
-def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) -> bool:
-    """Append the files not read before. Returns whether the table changed."""
+def stamp_of(path: str) -> str:
+    stat = os.stat(path)
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def columns(marker: re.Pattern[str], stmt: str) -> list[str]:
+    return [k.strip() for k in m.group(1).split(",")] if (m := marker.search(stmt)) else []
+
+
+def incremental(con: duckdb.DuckDBPyConnection, state: State, stmt: str, patterns: list[str]) -> bool:
+    """Add the files not read before, and with a key marker the files that changed. Returns whether the table changed."""
     if not (m := CREATE.search(stmt)):
         raise ValueError(f"incremental statement is not CREATE OR REPLACE TABLE ... AS: {stmt[:60]}")
     name, body = m.groups()
-    key = key_of(m.group(0))
+    merge, first, replace = columns(MERGE, stmt), columns(FIRST, stmt), columns(REPLACE, stmt)
+    # The server fetches tables.sql from main before a deploy brings the build.py that knows `first` and `replace`;
+    # that build appends such a table's rows without their rule. With the rule in the key, this build starts it over.
+    key = key_of(m.group(0) + "".join(f"\n{rule}: {keys}" for rule, keys in (("first", first), ("replace", replace)) if keys))
     stale = con.execute(
         "SELECT count(*) FROM staging._ingested WHERE tbl = ? AND digest <> ?", [name, key]
     ).fetchall()[0][0]
@@ -287,28 +315,56 @@ def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) 
     seen = {r[0] for r in con.execute("SELECT filename FROM staging._ingested WHERE tbl = ?", [name]).fetchall()}
     if not seen:
         con.execute(f"DROP TABLE IF EXISTS {name}")  # built in full before, or never
-    files = sorted({f for p in patterns for f in glob.glob(p, recursive=True)} - seen)
-    keys = [k.strip() for k in merge.group(1).split(",")] if (merge := MERGE.search(stmt)) else []
+        state.unstamp(name)
+    found = {f for p in patterns for f in glob.glob(p, recursive=True)}
+    changed: set[str] = set()
+    if merge or first or replace:
+        # Reading a file again is safe with a key, and a source that writes a file again under the same name (a
+        # Withings day) would otherwise keep its first version for good.
+        stamps = state.stamps(name)
+        changed = {f for f in found & seen if f in stamps and stamps[f] != stamp_of(f)}
+        # Files read before stamps were kept count as read in their present state.
+        state.stamp(name, {f: stamp_of(f) for f in found & seen if f not in stamps})
+    files = sorted((found - seen) | changed)
     for batch in batches(files):
         query = body.replace("$files", sql_list(batch))
+        read = {f: stamp_of(f) for f in batch}
         if not exists(con, name):
             partitioned = PARTITION.search(stmt)
             con.execute(f"CREATE TABLE {name} AS SELECT * FROM ({query}) LIMIT 0")
             if partitioned:
                 con.execute(f"ALTER TABLE {name} SET PARTITIONED BY ({partitioned.group(1)})")
             set_options(con, name, OPTION.findall(stmt))
+        if replace:
+            # Held in a temporary table, so the files are parsed once for the delete and the insert.
+            con.execute(f"CREATE OR REPLACE TEMP TABLE batch__ AS {query}")
         con.begin()
-        if keys:
+        if merge:
             # Later files win: a row whose key is already in the table replaces it.
-            on = " AND ".join(f"t.{k} IS NOT DISTINCT FROM s.{k}" for k in keys)
+            on = " AND ".join(f"t.{k} IS NOT DISTINCT FROM s.{k}" for k in merge)
             con.execute(
                 f"MERGE INTO {name} AS t USING ({query}) AS s ON {on} "
                 "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
             )
+        elif first:
+            # Earlier files win: a row whose key is already in the table is dropped.
+            on = " AND ".join(f"t.{k} IS NOT DISTINCT FROM s.{k}" for k in first)
+            con.execute(
+                f"INSERT INTO {name} BY NAME SELECT * FROM ({query}) AS s "
+                f"WHERE NOT EXISTS (SELECT 1 FROM {name} AS t WHERE {on})"
+            )
+        elif replace:
+            keys = ", ".join(replace)
+            con.execute(f"DELETE FROM {name} WHERE ({keys}) IN (SELECT DISTINCT {keys} FROM batch__)")
+            con.execute(f"INSERT INTO {name} BY NAME SELECT * FROM batch__")
         else:
             con.execute(f"INSERT INTO {name} BY NAME {query}")
-        con.executemany("INSERT INTO staging._ingested VALUES (?, ?, ?)", [[name, key, f] for f in batch])
+        if fresh := [[name, key, f] for f in batch if f not in changed]:
+            con.executemany("INSERT INTO staging._ingested VALUES (?, ?, ?)", fresh)
         con.commit()
+        state.stamp(name, read)
+        if replace:
+            con.execute("DROP TABLE batch__")
     print(f"{name}: {len(files)} new files", file=sys.stderr)
     return bool(files or stale)
 
@@ -369,7 +425,7 @@ def build() -> tuple[int, int]:
             if ordered:
                 con.execute("SET preserve_insertion_order = true")
             if (m := MARKER.search(stmt)) and name:
-                if incremental(con, text, m.group(1).split()):
+                if incremental(con, state, text, m.group(1).split()):
                     rebuilt.add(name)
             elif create_m and name:
                 patterns = globs(stmt, names)
