@@ -53,7 +53,7 @@ print("settings:", {k: v for k, v in env.items() if k.startswith(("DUCKDB_", "MA
 started, code = time.monotonic(), None
 PASS = re.compile(r"^  \d+s, peak \d+ MB: [\w.]+$|^build peak \d+ MB$|^compacted in \d+s, peak \d+ MB$")
 # A failed table's line is `<table>: <error>`: only the table and the kind of error pass.
-FAILED = re.compile(r"^([\w.]+): ((?:[A-Z][a-z]+ )*Error|[A-Za-z]+Exception)?")
+FAILED = re.compile(r"^([\w.]+): ((?:[A-Za-z]+ )*Error|[A-Za-z]+Exception)?")
 try:
     build = subprocess.Popen(
         ["nice", "-n", "10", sys.executable, f"{app}/build.py"], cwd="/data", env=env,
