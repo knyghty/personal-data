@@ -28,8 +28,9 @@ convert() {
     *.gz) target=$dir/${key%.gz} ;;
     *) target=$dir/$key ;;
   esac
-  # A file the collector wrote again under the same name comes again, newer: convert it again.
-  [ -e "$target" ] && ! [ "$source" -nt "$target" ] && return 0
+  # The copy keeps the bucket file's mtime, so a file the collector wrote again under the same name, which comes
+  # with a new mtime, is converted again.
+  [ -e "$target" ] && [ "$(stat -c %Y "$source")" = "$(stat -c %Y "$target")" ] && return 0
   temporary=$dir/incoming/import-$$-$RANDOM
   case $key in
     *.json.gz) gzip -dc "$source" | zstd -19 -q -o "$temporary" ;;
