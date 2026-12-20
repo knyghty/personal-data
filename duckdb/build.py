@@ -402,10 +402,13 @@ def build() -> tuple[int, int]:
             f.write("".join(line + "\n" for line in failed))
         os.replace(path + ".tmp", path)
     telemetry.reset_peak()
+    compact_started = time.monotonic()
     with sentry_sdk.start_span(op="build.compact", name="compact"):
         compact(con, state)
     con.close()
-    peak = max(peak, telemetry.peak_since_reset_mb())
+    compact_peak = telemetry.peak_since_reset_mb()
+    print(f"compacted in {time.monotonic() - compact_started:.0f}s, peak {compact_peak} MB", file=sys.stderr)
+    peak = max(peak, compact_peak)
     print(f"build peak {peak} MB", file=sys.stderr)
     return (1 if failed else 0), peak
 
@@ -419,7 +422,6 @@ def compact(con: duckdb.DuckDBPyConnection, state: State) -> None:
     cost about 25 seconds of catalog reads, and a week of them made ATTACH take 30 seconds and an expiry 90 minutes.
     An hour's worth expires in seconds.
     """
-    started = time.monotonic()
     con.execute("CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 1 HOUR)")
     con.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
     last = state.get("compacted")
@@ -428,7 +430,6 @@ def compact(con: duckdb.DuckDBPyConnection, state: State) -> None:
         # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
         con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
         state.set("compacted", "", str(time.time()))
-    print(f"compacted in {time.monotonic() - started:.0f}s", file=sys.stderr)
 
 
 if __name__ == "__main__":
