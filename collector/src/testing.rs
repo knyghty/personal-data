@@ -23,7 +23,7 @@ use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::task::TaskTracker;
 use tracing::error;
 use uuid::Uuid;
@@ -275,12 +275,13 @@ fn fake_raw(api: &str, http: reqwest::Client) -> Raw {
         panic!("fake bucket at {api}");
     };
     Raw {
-        bucket: found,
-        credentials: Credentials::new("key", "secret"),
+        bucket: Some((found, Credentials::new("key", "secret"))),
+        compressing: Semaphore::new(2),
         http,
         ingest_url: Some(format!("{api}/ingest")),
         defer_ingest: AtomicBool::new(false),
         pending: AsyncMutex::default(),
+        root: None,
         runs: AtomicUsize::new(0),
     }
 }

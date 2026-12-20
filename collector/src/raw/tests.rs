@@ -1,8 +1,15 @@
 //! Tests against the fake bucket and ingest route.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::env::temp_dir;
+use std::fs::{read, read_dir, remove_dir_all};
 
 use anyhow::{Result, ensure};
+use tokio::sync::{Mutex, Semaphore};
+use uuid::Uuid;
+use zstd::bulk::decompress;
+
+use super::Raw;
 
 use crate::storage::File;
 use crate::testing;
@@ -145,5 +152,48 @@ async fn defers_ingest_outside_a_run() -> Result<()> {
         testing::lock(&recorded).trees.last() == Some(&vec!["raw/push/3.json".to_owned()]),
         "flush names what is queued"
     );
+    Ok(())
+}
+
+/// With a local root, JSON lands zstd-compressed under its path plus `.zst` and anything else as it is, nothing is
+/// left in `incoming/`, and one ingest call names both paths.
+#[tokio::test]
+async fn writes_to_a_local_directory() -> Result<()> {
+    let (api, recorded) = testing::fake_github().await;
+    let root = temp_dir().join(format!("raw-{}", Uuid::new_v4()));
+    let raw = Raw {
+        bucket: None,
+        compressing: Semaphore::new(2),
+        defer_ingest: AtomicBool::new(false),
+        http: reqwest::Client::new(),
+        ingest_url: Some(format!("{api}/ingest")),
+        pending: Mutex::default(),
+        root: Some(root.clone()),
+        runs: AtomicUsize::new(0),
+    };
+    let files = [
+        file("raw/a/1.json", "{\"a\":1}"),
+        file("raw/b/2.csv", "x,y"),
+    ];
+    let key = tri!(raw.save(&files, "local").await);
+    ensure!(key.as_deref() == Some("raw/a/1.json.zst"), "the first key");
+    let packed = tri!(read(root.join("raw/a/1.json.zst")));
+    ensure!(
+        tri!(decompress(&packed, 1 << 20)) == b"{\"a\":1}",
+        "the JSON, compressed"
+    );
+    ensure!(
+        tri!(read(root.join("raw/b/2.csv"))) == b"x,y",
+        "the CSV, as it is"
+    );
+    ensure!(
+        tri!(read_dir(root.join("incoming"))).next().is_none(),
+        "no file left half way"
+    );
+    ensure!(
+        testing::lock(&recorded).trees == vec![vec!["raw/a/1.json", "raw/b/2.csv"]],
+        "one ingest call with both paths"
+    );
+    tri!(remove_dir_all(&root));
     Ok(())
 }

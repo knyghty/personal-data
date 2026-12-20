@@ -1,4 +1,5 @@
-//! Keep raw files in the bucket, gzipped, and tell the query server which ones arrived.
+//! Keep raw files in the bucket, gzipped, or in a local directory with JSON zstd-compressed, and tell the query
+//! server which ones arrived.
 //!
 //! Each ingest call wakes the query server and starts a build of several minutes, so with `defer_ingest` files
 //! stored outside the hourly run (pushes and webhooks, some every 15 minutes) are only queued here and named in the
@@ -11,7 +12,9 @@ mod tests;
 use core::mem;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+use std::fs::{File as Disk, create_dir_all, rename};
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use flate2::Compression;
@@ -19,9 +22,12 @@ use flate2::write::GzEncoder;
 use reqwest::{Client, StatusCode};
 use rusty_s3::{Bucket, Credentials, S3Action as _};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 use tracing::{Instrument as _, info, info_span, warn};
+use uuid::Uuid;
+use zstd::bulk::compress;
 
 use crate::storage::File;
 use crate::tri;
@@ -34,13 +40,15 @@ const INGEST_TIMEOUT: Duration = Duration::from_mins(1);
 const RETRY_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 2000 };
 /// How long a signed upload URL stays valid.
 const SIGNED_FOR: Duration = Duration::from_mins(15);
+/// zstd level of JSON files on local disk: the smallest files, at about 0.5 s per MB.
+const ZSTD_LEVEL: i32 = 19;
 
-/// The bucket that holds `raw/`, and the query server to tell about new files.
+/// The bucket or local directory that holds `raw/`, and the query server to tell about new files.
 pub(crate) struct Raw {
-    /// The bucket, path style.
-    pub bucket: Bucket,
-    /// Access key of the bucket.
-    pub credentials: Credentials,
+    /// The bucket, path style, and its access key. Unused when `root` is set.
+    pub bucket: Option<(Bucket, Credentials)>,
+    /// Compressions at once into `root`; zstd level 19 takes up to about 100 MB each.
+    pub compressing: Semaphore,
     /// Queue the paths stored outside a run instead of calling ingest for them straight away.
     pub defer_ingest: AtomicBool,
     /// Shared HTTP client.
@@ -49,6 +57,10 @@ pub(crate) struct Raw {
     pub ingest_url: Option<String>,
     /// Paths stored outside a run and not yet named in an ingest call.
     pub pending: Mutex<Vec<String>>,
+    /// A local directory that holds `raw/`, used instead of the bucket: JSON files go there zstd-compressed under
+    /// their path plus `.zst`, others as they are, each written to `incoming/` beside `raw/`, synced and renamed into
+    /// place so no reader sees half a file.
+    pub root: Option<PathBuf>,
     /// Runs under way; while one is, files go to the query server at once.
     pub runs: AtomicUsize,
 }
@@ -74,9 +86,16 @@ impl Raw {
         }
     }
 
-    /// The bucket key of a repo-relative path: the same path with `.gz` appended.
-    pub(crate) fn key(path: &str) -> String {
-        format!("{path}.gz")
+    /// The stored name of a repo-relative path: in the bucket the path plus `.gz`; on disk a JSON file's path plus
+    /// `.zst` and any other path as it is.
+    pub(crate) fn key(&self, path: &str) -> String {
+        if self.root.is_none() {
+            format!("{path}.gz")
+        } else if Path::new(path).extension().is_some_and(|ext| ext == "json") {
+            format!("{path}.zst")
+        } else {
+            path.to_owned()
+        }
     }
 
     /// Tell the query server about `paths`, with the queued ones, or only queue them outside a run when deferring.
@@ -103,18 +122,25 @@ impl Raw {
         self.send(&all, message).await;
     }
 
-    /// Upload one file gzipped, retrying on 5xx, 429 and network errors.
+    /// Store one file: write it to `root`, or upload it gzipped, retrying on 5xx, 429 and network errors.
     async fn put(&self, path: &str, content: &[u8]) -> Result<()> {
-        let key = Self::key(path);
+        let key = self.key(path);
+        if let Some(root) = self.root.clone() {
+            let _permit = tri!(self.compressing.acquire().await);
+            let squeeze = key != path;
+            let bytes = content.to_vec();
+            return tri!(spawn_blocking(move || write_local(&root, &key, &bytes, squeeze)).await);
+        }
+        let Some((bucket, credentials)) = self.bucket.as_ref().map(|pair| (&pair.0, &pair.1))
+        else {
+            bail!("neither RAW_ROOT nor a bucket is set");
+        };
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         tri!(encoder.write_all(content));
         let body = tri!(encoder.finish());
         let mut attempt = 1_u32;
         loop {
-            let url = self
-                .bucket
-                .put_object(Some(&self.credentials), &key)
-                .sign(SIGNED_FOR);
+            let url = bucket.put_object(Some(credentials), &key).sign(SIGNED_FOR);
             let sent = self
                 .http
                 .put(url)
@@ -169,7 +195,7 @@ impl Raw {
         info!(files = files.len(), "stored: {message}");
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         self.notify(&paths, message).await;
-        Ok(Some(Self::key(&first.path)))
+        Ok(Some(self.key(&first.path)))
     }
 
     /// Call ingest with `paths`. It also lists the bucket, so a failed call only delays the tables.
@@ -211,6 +237,35 @@ impl Raw {
         let message = format!("upload: {path} ({} bytes)", content.len());
         info!("stored: {message}");
         self.notify(&[path], &message).await;
-        Ok(Self::key(path))
+        Ok(self.key(path))
     }
+}
+
+/// Write `content` to `<root>/<key>`, zstd-compressed when `squeeze`, through a synced file in `<root>/incoming/` that
+/// is renamed into place.
+#[expect(
+    clippy::single_call_fn,
+    reason = "runs on a blocking thread, apart from the async `put`"
+)]
+fn write_local(root: &Path, key: &str, content: &[u8], squeeze: bool) -> Result<()> {
+    let body = if squeeze {
+        tri!(compress(content, ZSTD_LEVEL))
+    } else {
+        content.to_vec()
+    };
+    let incoming = root.join("incoming");
+    let destination = root.join(key);
+    let Some(parent) = destination.parent() else {
+        bail!("{key} has no directory");
+    };
+    tri!(create_dir_all(&incoming));
+    tri!(create_dir_all(parent));
+    let temporary = incoming.join(Uuid::new_v4().to_string());
+    let mut file = tri!(Disk::create(&temporary));
+    tri!(file.write_all(&body));
+    tri!(file.sync_all());
+    drop(file);
+    tri!(rename(&temporary, &destination));
+    tri!(tri!(Disk::open(parent)).sync_all());
+    Ok(())
 }
