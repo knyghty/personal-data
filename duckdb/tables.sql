@@ -4,7 +4,12 @@
 
 SET preserve_insertion_order = false;
 
-CREATE OR REPLACE TABLE build_info AS SELECT now() AS built_at;
+-- build.py sets the variables: the memory (process RSS) of the build before this one and of the last daily merge of
+-- small files at their peak.
+CREATE OR REPLACE TABLE build_info AS
+SELECT now() AS built_at, getvariable('previous_build_peak_mb')::INTEGER AS previous_build_peak_mb,
+       to_timestamp(getvariable('last_merge_at')::BIGINT) AS last_merge_at,
+       getvariable('last_merge_peak_mb')::INTEGER AS last_merge_peak_mb;
 
 -- Withings ---------------------------------------------------------------------
 
@@ -2910,7 +2915,7 @@ COMMENT ON TABLE ing_transaction IS 'Transactions on the ING accounts through En
 COMMENT ON TABLE mortgage_part IS 'The owner''s ING mortgage per loan part (leningdeel), from the newest hand-checked terms: type annuity, linear or interest_only, balance at as_of, yearly rate as a fraction, fixed_until (end of the rate period), ends (end of the term), payee (how the payment appears in ing_transaction), the document it came from and a note saying which terms are estimated rather than read from a document. There is no API for the mortgage itself: refresh from each yearly ING jaaroverzicht hypotheek or rate change letter.';
 COMMENT ON TABLE mortgage_schedule IS 'The mortgage computed month by month from mortgage_part: per part and month the balance before the payment, interest, repayment and payment in EUR. Assumes payments as agreed and no extra repayments; past fixed_until the rate is unknown and taken as unchanged (rate_assumed). For the balance on a date take the month''s balance_start; for interest paid in a year (aftrekbare rente) sum interest. Compare with mortgage_check and the next jaaroverzicht.';
 COMMENT ON TABLE mortgage_check IS 'Per month up to now: the expected mortgage payment (all parts) against what was paid from ING to the payee in mortgage_part, by booking month, with the expected interest, repayment and balance after the month. A difference beyond cents means the schedule is off: a rate change, an extra repayment, or a changed payment date.';
-COMMENT ON TABLE build_info IS 'When these tables were last built from raw/.';
+COMMENT ON TABLE build_info IS 'When these tables were last built from raw/, and for sizing the machine: the peak memory in MB of the build process in the build before this one, and when the last daily merge of small files ran and its peak memory in MB.';
 COMMENT ON TABLE seasonal_produce IS 'Dutch fruit and vegetables in season per month (1-12), from the Voedingscentrum seasonal calendar (based on Velt), which Milieu Centraal links to: one row per month, kind (vegetable or fruit) and Dutch name, lowercase. In season means grown outdoors or in an unheated greenhouse in the Netherlands, or stored without much energy (apples and pears all year). Produce never listed (bananas, citrus, avocado) never grows here in season.';
 COMMENT ON TABLE offer IS 'Supermarket and drugstore offers, one row per offer: source prijsprofeet (Albert Heijn, Dirk and other supermarkets from the PrijsProfeet API, with brand, EAN, category, Nutri-Score and the mechanic such as one_plus_one) or folderz (Kruidvat, Etos and other stores from folderz.nl list pages, with folderz''s quality rating excellent, good, average, poor or none). Prices in EUR; price is the offer price, null for a 1+1 without a price. valid_from and valid_until bound the offer; PrijsProfeet lists next week''s offers a week early (valid_from after first_seen), folderz validity is the days left on the card. first_seen is when the collector first stored it, which for the first pull is not when the offer started. History starts 6 November 2026.';
 COMMENT ON TABLE watch IS 'The hand-kept list in duckdb/watchlist.json of items the owner wants to know about when on offer: pattern is a case-insensitive regex over the offer name, exclude an optional regex that rules a matching offer out (kids'' vitamins), stores the store slugs it applies to (null is every store), till a regex over the Albert Heijn till name in ah_receipt_item for the usual price. The collector reads the same file and sends a Home Assistant notification when a new offer matches.';

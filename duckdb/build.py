@@ -332,6 +332,11 @@ def build() -> tuple[int, int]:
         con = connect()
     state = State(con)
     built = state.all()
+    # For build_info: what the build before this one and the last daily merge held at their peak, to size the machine.
+    previous, merged = state.get("build_peak"), state.get("merge_peak")
+    con.execute(f"SET VARIABLE previous_build_peak_mb = {int(previous[1]) if previous else 'NULL'}")
+    merge_at, merge_peak = merged[1].split(":") if merged else ("NULL", "NULL")
+    con.execute(f"SET VARIABLE last_merge_at = {merge_at}; SET VARIABLE last_merge_peak_mb = {merge_peak}")
     # Asking the catalog whether a table exists after a commit reloads the whole catalog, about 25 seconds each time:
     # read the tables once and keep the set up to date instead.
     present = existing(con)
@@ -442,6 +447,7 @@ def build() -> tuple[int, int]:
     print(f"compacted in {time.monotonic() - compact_started:.0f}s, peak {compact_peak} MB", file=sys.stderr)
     peak = max(peak, compact_peak)
     print(f"build peak {peak} MB", file=sys.stderr)
+    state.set("build_peak", "", str(peak))
     return (1 if failed else 0), peak
 
 
@@ -485,6 +491,7 @@ def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, lis
     # rewrites data that is fine as it is, and holds the most memory of anything in the build.
     size = f", max_file_size => {int(COMPACT_MAX_FILE_SIZE)}" if COMPACT_MAX_FILE_SIZE else ""
     errors = []
+    merge_peak = 0
     # Again every day, for a table made before its `-- option:` lines were written.
     for name, pairs in options.items():
         try:
@@ -503,6 +510,7 @@ def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, lis
             except duckdb.Error as e:
                 errors.append(f"{schema}.{table}: {str(e).splitlines()[0]}")
             took, table_peak = time.monotonic() - started, telemetry.peak_since_reset_mb()
+            merge_peak = max(merge_peak, table_peak)
             if took > 5 or table_peak >= PRINT_PEAK_MB:
                 print(f"  {took:.0f}s, peak {table_peak} MB: merge {schema}.{table}", file=sys.stderr, flush=True)
         # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
@@ -511,6 +519,7 @@ def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, lis
         errors.append(str(e).splitlines()[0])
     finally:
         con.execute(f"SET memory_limit = '{limit}'")
+    state.set("merge_peak", "", f"{time.time():.0f}:{merge_peak}")
     if errors:
         # Not recorded as done, so the next build tries again.
         return f"compact: {'; '.join(errors)}"
