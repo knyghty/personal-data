@@ -239,7 +239,11 @@ ORDER BY 1;
 -- Network ------------------------------------------------------------------------
 
 -- The Pi pushes one body an hour (pi/push_network.py); every table below is keyed by its sent_at.
+-- Each wifi table reads only the pushes it has not read before (`$files`) and merges them in by its key, so an hour's
+-- build costs one push however many there have been; a push stored twice replaces its own rows.
 -- Signal is in dBm; rssi is the controller's signal above the noise floor; rates are kbit/s.
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, mac
 CREATE OR REPLACE TABLE wifi_client AS
 SELECT sent_at::TIMESTAMPTZ AS ts, c->>'mac' AS mac, coalesce(c->>'name', c->>'hostname') AS name, c->>'hostname' AS hostname,
        c->>'ip' AS ip, c->>'oui' AS oui, (c->>'is_wired')::BOOLEAN AS is_wired, c->>'essid' AS essid, c->>'radio' AS radio,
@@ -249,17 +253,19 @@ SELECT sent_at::TIMESTAMPTZ AS ts, c->>'mac' AS mac, coalesce(c->>'name', c->>'h
        (c->>'tx_retries')::BIGINT AS tx_retries, (c->>'satisfaction')::INTEGER AS satisfaction, (c->>'uptime')::BIGINT AS uptime_s,
        to_timestamp((c->>'assoc_time')::BIGINT) AS assoc_ts, to_timestamp((c->>'first_seen')::BIGINT) AS first_seen,
        (c->>'tx_power')::INTEGER AS tx_power, (c->>'powersave_enabled')::BOOLEAN AS powersave
-FROM read_json('raw/network/push/**/*.json', columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(clients JSON[])'},
+FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(clients JSON[])'},
                maximum_object_size = 67108864),
      unnest(unifi.clients) AS t(c)
 QUALIFY row_number() OVER (PARTITION BY sent_at, mac ORDER BY ts) = 1;
 
 -- One row per access point radio per push: the channel it was on and how busy the air was.
 -- cu_total is the channel utilisation in percent, cu_self_tx and cu_self_rx the share that was the AP's own traffic.
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, ap, radio
 CREATE OR REPLACE TABLE wifi_radio AS
 WITH d AS (
   SELECT sent_at, unnest(unifi.devices) AS dev
-  FROM read_json('raw/network/push/**/*.json', columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
+  FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
                  maximum_object_size = 67108864)
 )
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, s->>'radio' AS radio, (s->>'channel')::INTEGER AS channel,
@@ -273,6 +279,8 @@ FROM d, unnest(from_json(dev->'radio_table_stats', '["JSON"]')) AS t(s),
 QUALIFY row_number() OVER (PARTITION BY sent_at, ap, radio ORDER BY ts) = 1;
 
 -- One row per access point per push: uptime, load and the wired uplink.
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, mac
 CREATE OR REPLACE TABLE wifi_ap AS
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, dev->>'mac' AS mac, dev->>'model' AS model, dev->>'version' AS firmware,
        (dev->>'uptime')::BIGINT AS uptime_s, (dev->>'state')::INTEGER AS state, (dev->>'satisfaction')::INTEGER AS satisfaction,
@@ -280,28 +288,32 @@ SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, dev->>'mac' AS mac, dev->
        (dev->'uplink'->>'speed')::INTEGER AS uplink_mbps, (dev->'uplink'->>'full_duplex')::BOOLEAN AS uplink_full_duplex,
        (dev->'uplink'->>'rx_bytes')::BIGINT AS uplink_rx_bytes, (dev->'uplink'->>'tx_bytes')::BIGINT AS uplink_tx_bytes,
        (dev->'uplink'->>'rx_errors')::BIGINT AS uplink_rx_errors, (dev->'uplink'->>'tx_errors')::BIGINT AS uplink_tx_errors
-FROM read_json('raw/network/push/**/*.json', columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
+FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
                maximum_object_size = 67108864),
      unnest(unifi.devices) AS t(dev)
 QUALIFY row_number() OVER (PARTITION BY sent_at, mac ORDER BY ts) = 1;
 
 -- One row per wifi network (SSID) per radio per push, with the bytes the AP moved on it since it booted.
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, ap, essid, radio
 CREATE OR REPLACE TABLE wifi_network AS
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, v->>'essid' AS essid, v->>'radio' AS radio, (v->>'channel')::INTEGER AS channel,
        (v->>'num_sta')::INTEGER AS clients, (v->>'tx_power')::INTEGER AS tx_power, (v->>'satisfaction')::INTEGER AS satisfaction,
        v->>'state' AS state, (v->>'rx_bytes')::BIGINT AS rx_bytes, (v->>'tx_bytes')::BIGINT AS tx_bytes,
        (v->>'tx_retries')::BIGINT AS tx_retries, (v->>'tx_errors')::BIGINT AS tx_errors, (v->>'rx_errors')::BIGINT AS rx_errors,
        (v->>'avg_client_signal')::INTEGER AS avg_client_signal_dbm
-FROM read_json('raw/network/push/**/*.json', columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
+FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSON[])'},
                maximum_object_size = 67108864),
      unnest(unifi.devices) AS t(dev), unnest(from_json(dev->'vap_table', '["JSON"]')) AS u(v)
 QUALIFY row_number() OVER (PARTITION BY sent_at, ap, essid, radio ORDER BY ts) = 1;
 
 -- The networks the AP hears around the flat, summarised per channel and width every hour. rssi is above the noise floor,
 -- so 40 is a strong neighbour and 10 a faint one. radio ng is 2.4 GHz, na 5 GHz.
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, radio, channel, width_mhz
 CREATE OR REPLACE TABLE wifi_neighbour_hour AS
 SELECT sent_at::TIMESTAMPTZ AS ts, n.radio, n.channel, n.bw AS width_mhz, n.count, n.max_rssi, n.mean_rssi
-FROM read_json('raw/network/push/**/*.json',
+FROM read_json($files,
                columns = {sent_at: 'VARCHAR',
                           unifi: 'STRUCT(neighbours_by_channel STRUCT(radio VARCHAR, channel INTEGER, bw INTEGER, count INTEGER, max_rssi INTEGER, mean_rssi DOUBLE)[])'},
                maximum_object_size = 67108864),
@@ -309,12 +321,14 @@ FROM read_json('raw/network/push/**/*.json',
 QUALIFY row_number() OVER (PARTITION BY sent_at, n.radio, n.channel, n.bw ORDER BY ts) = 1;
 
 -- Every neighbouring network the AP heard, once a day (the first push after midnight carries the full list).
+-- incremental: raw/network/push/**/*.json
+-- merge: ts, bssid, channel
 CREATE OR REPLACE TABLE wifi_neighbour AS
 SELECT sent_at::TIMESTAMPTZ AS ts, n->>'bssid' AS bssid, n->>'essid' AS essid, (n->>'channel')::INTEGER AS channel,
        (n->>'bw')::INTEGER AS width_mhz, (n->>'rssi')::INTEGER AS rssi, (n->>'signal')::INTEGER AS signal_dbm,
        (n->>'noise')::INTEGER AS noise_dbm, n->>'radio' AS radio, n->>'band' AS band, n->>'security' AS security,
        n->>'oui' AS oui, (n->>'is_ubnt')::BOOLEAN AS is_ubnt, (n->>'age')::INTEGER AS age_s
-FROM read_json('raw/network/push/**/*.json', columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(neighbours JSON[])'},
+FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(neighbours JSON[])'},
                maximum_object_size = 67108864),
      unnest(unifi.neighbours) AS t(n)
 QUALIFY row_number() OVER (PARTITION BY sent_at, bssid, channel ORDER BY ts) = 1;
