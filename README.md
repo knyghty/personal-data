@@ -684,7 +684,7 @@ The raw files keep every copy, because the sources disagree in detail and timing
 
 ## Query with DuckDB
 
-`duckdb/tables.sql` defines clean, deduplicated tables, each with a comment that describes it. `duckdb/build.py` builds them into DuckLake: a SQLite catalog and Parquet files, both on the query server's volume. With the Parquet files in the bucket, a query over a week of Home Assistant data took 3.8 s instead of 0.13 s. The build skips a table when its statement, its files and the tables it reads did not change. It reads the large Apple Health pushes incrementally, so a build reads only their new files. A table marked `-- partition: year(ts), month(ts)` is split into files by month, so a query for a recent period opens only recent files.
+`duckdb/tables.sql` defines clean, deduplicated tables, each with a comment that describes it. `duckdb/build.py` builds them into DuckLake: a SQLite catalog and Parquet files, both on the query server's volume. With the Parquet files in the bucket, a query over a week of Home Assistant data took 3.8 s instead of 0.13 s. The build skips a table when its statement, its files and the tables it reads did not change. Every table whose source keeps growing is marked `-- incremental:` and reads only the files it has not read before, so a build's memory and time do not grow with the data; `duckdb/check_tables.py` fails CI for a table that reads a whole source and is not listed in `duckdb/whole_tables.txt`, and `CLAUDE.md` says how to add one. A table marked `-- partition: year(ts), month(ts)` is split into files by month, so a query for a recent period opens only recent files.
 
 ### Query server
 
