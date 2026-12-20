@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::env::Vars;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
@@ -23,7 +23,7 @@ use reqwest::Client;
 use rusty_s3::{Bucket, Credentials, UrlStyle};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument as _, error, info, info_span, warn};
 
@@ -975,34 +975,45 @@ impl Env {
             .and_then(|value| value.parse().ok())
     }
 
-    /// The bucket from the variables `fly storage create` sets, and the query server's `INGEST_URL`.
+    /// `RAW_ROOT`, a local directory that holds `raw/`, or else the bucket from the variables `fly storage create`
+    /// sets; and the query server's `INGEST_URL`.
     fn raw(&self, http: Client) -> Result<Raw> {
-        let endpoint = tri!(
-            tri!(self.required("AWS_ENDPOINT_URL_S3"))
-                .parse()
-                .context("AWS_ENDPOINT_URL_S3 is not a URL")
-        );
-        let region = self.get("AWS_REGION").unwrap_or_else(|| "auto".into());
-        let bucket = tri!(
-            Bucket::new(
-                endpoint,
-                UrlStyle::Path,
-                tri!(self.required("BUCKET_NAME")),
-                region
-            )
-            .context("bucket")
-        );
+        let root = self.get("RAW_ROOT").map(PathBuf::from);
+        let bucket = if root.is_some() {
+            None
+        } else {
+            let endpoint = tri!(
+                tri!(self.required("AWS_ENDPOINT_URL_S3"))
+                    .parse()
+                    .context("AWS_ENDPOINT_URL_S3 is not a URL")
+            );
+            let region = self.get("AWS_REGION").unwrap_or_else(|| "auto".into());
+            let found = tri!(
+                Bucket::new(
+                    endpoint,
+                    UrlStyle::Path,
+                    tri!(self.required("BUCKET_NAME")),
+                    region
+                )
+                .context("bucket")
+            );
+            Some((
+                found,
+                Credentials::new(
+                    tri!(self.required("AWS_ACCESS_KEY_ID")),
+                    tri!(self.required("AWS_SECRET_ACCESS_KEY")),
+                ),
+            ))
+        };
         Ok(Raw {
             bucket,
-            credentials: Credentials::new(
-                tri!(self.required("AWS_ACCESS_KEY_ID")),
-                tri!(self.required("AWS_SECRET_ACCESS_KEY")),
-            ),
+            compressing: Semaphore::new(2),
             http,
             ingest_url: self.get("INGEST_URL"),
             // INGEST_EVERY_SAVE calls ingest for every file again, waking the query server each time.
             defer_ingest: AtomicBool::new(self.get("INGEST_EVERY_SAVE").is_none()),
             pending: Mutex::default(),
+            root,
             runs: AtomicUsize::new(0),
         })
     }

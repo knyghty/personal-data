@@ -12,6 +12,8 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 # Already in the tree via reqwest; inflates Google's export archives.
 flate2 = "1"
+# Raw JSON on local disk is zstd level 19.
+zstd = "0.13"
 futures-util = "0.3"
 # DEGIRO's one-time passwords: HMAC-SHA1 TOTP (RFC 6238).
 hmac = "0.13"
