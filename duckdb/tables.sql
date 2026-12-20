@@ -1745,25 +1745,23 @@ ORDER BY e->>'uuid', filename DESC;
 
 -- SMS, MMS and RCS messages from the Mac's Messages database (no iMessage), sent with the push since 2026-12-16.
 -- Each push holds only messages it has not sent before, but a failed push is sent again, so later files win per guid.
--- read_raw and json_transform parse one push at a time and only the messages field.
+-- read_json with named columns streams each push and keeps only the messages field (read_raw holds whole pushes).
 -- incremental: raw/screen_time/push/**/*.json*
 -- merge: guid
 CREATE OR REPLACE TABLE message AS
 WITH m AS (
-  SELECT filename, json_transform(content, '{"host": "VARCHAR"}').host AS host,
-         unnest(json_transform(content, '{"messages": [{"rowid": "BIGINT", "guid": "VARCHAR", "service": "VARCHAR",
-           "account": "VARCHAR", "is_from_me": "BIGINT", "handle": "VARCHAR", "handle_service": "VARCHAR",
-           "handle_country": "VARCHAR", "destination_caller_id": "VARCHAR", "subject": "VARCHAR", "text": "VARCHAR",
-           "is_read": "BIGINT", "is_sent": "BIGINT", "is_delivered": "BIGINT", "is_audio_message": "BIGINT",
-           "item_type": "BIGINT", "associated_message_type": "BIGINT", "associated_message_guid": "VARCHAR",
-           "associated_message_emoji": "VARCHAR", "thread_originator_guid": "VARCHAR", "reply_to_guid": "VARCHAR",
-           "balloon_bundle_id": "VARCHAR", "expressive_send_style_id": "VARCHAR", "group_title": "VARCHAR",
-           "group_action_type": "BIGINT", "error": "BIGINT", "chat": "VARCHAR", "chat_guid": "VARCHAR",
-           "chat_name": "VARCHAR", "chat_service": "VARCHAR", "chat_style": "BIGINT", "date": "DOUBLE",
-           "date_read": "DOUBLE", "date_delivered": "DOUBLE", "date_edited": "DOUBLE", "date_retracted": "DOUBLE",
-           "participants": ["VARCHAR"],
-           "attachments": [{"name": "VARCHAR", "mime_type": "VARCHAR", "bytes": "BIGINT", "path": "VARCHAR"}]}]}').messages) AS m
-  FROM read_raw($files)
+  SELECT filename, host, unnest(messages) AS m
+  FROM read_json($files, filename = true, maximum_object_size = 33554432,
+                 columns = {host: 'VARCHAR', messages: 'STRUCT(rowid BIGINT, guid VARCHAR, service VARCHAR,
+                   account VARCHAR, is_from_me BIGINT, handle VARCHAR, handle_service VARCHAR, handle_country VARCHAR,
+                   destination_caller_id VARCHAR, subject VARCHAR, "text" VARCHAR, is_read BIGINT, is_sent BIGINT,
+                   is_delivered BIGINT, is_audio_message BIGINT, item_type BIGINT, associated_message_type BIGINT,
+                   associated_message_guid VARCHAR, associated_message_emoji VARCHAR, thread_originator_guid VARCHAR,
+                   reply_to_guid VARCHAR, balloon_bundle_id VARCHAR, expressive_send_style_id VARCHAR,
+                   group_title VARCHAR, group_action_type BIGINT, error BIGINT, chat VARCHAR, chat_guid VARCHAR,
+                   chat_name VARCHAR, chat_service VARCHAR, chat_style BIGINT, "date" DOUBLE, date_read DOUBLE,
+                   date_delivered DOUBLE, date_edited DOUBLE, date_retracted DOUBLE, participants VARCHAR[],
+                   attachments STRUCT(name VARCHAR, mime_type VARCHAR, bytes BIGINT, path VARCHAR)[])[]'})
 )
 SELECT m.guid, to_timestamp(978307200 + m.date) AS ts, host, m.service, m.is_from_me = 1 AS is_from_me,
        m.handle, m.chat, nullif(m.chat_name, '') AS chat_name, m.chat_style = 43 AS is_group, m.participants,
