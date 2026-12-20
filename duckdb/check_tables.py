@@ -28,6 +28,8 @@ def check(sql: str, whole: set[str]) -> list[str]:
     errors = []
     named: dict[str, bool] = {}  # variables and macros: whether they read raw files
     reading = set()
+    created: set[str] = set()
+    incremental: set[str] = set()
     for stmt in (s.strip() for s in re.split(r";\s*$", sql, flags=re.M) if s.strip()):
         code = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--"))
         direct = bool(GLOB.search(code)) or any(reads and uses(code, name) for name, reads in named.items())
@@ -37,7 +39,13 @@ def check(sql: str, whole: set[str]) -> list[str]:
                 named[m.group(1)] = direct
             continue
         name = create.group(1)
+        # A second statement for the same table replaces what the first built, which an incremental table cannot take:
+        # its next batch meets the other statement's columns (wifi_network, 2026-12-20).
+        if name in created and (name in incremental or MARKER.search(stmt)):
+            errors.append(f"{name}: built by two statements, one of them incremental")
+        created.add(name)
         if marker := MARKER.search(stmt):
+            incremental.add(name)
             if "$files" not in code:
                 errors.append(f"{name}: marked incremental but does not read $files")
             if GLOB.search(code):

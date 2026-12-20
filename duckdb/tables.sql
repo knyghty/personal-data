@@ -312,9 +312,10 @@ FROM read_json($files, columns = {sent_at: 'VARCHAR', unifi: 'STRUCT(devices JSO
 QUALIFY row_number() OVER (PARTITION BY sent_at, mac ORDER BY ts) = 1;
 
 -- One row per wifi network (SSID) per radio per push, with the bytes the AP moved on it since it booted.
+-- Not wifi_network: that is the Mac's table of networks it joined, further down, which replaced this one every build.
 -- incremental: raw/network/push/**/*.json
 -- merge: ts, ap, essid, radio
-CREATE OR REPLACE TABLE wifi_network AS
+CREATE OR REPLACE TABLE wifi_ap_network AS
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, v->>'essid' AS essid, v->>'radio' AS radio, (v->>'channel')::INTEGER AS channel,
        (v->>'num_sta')::INTEGER AS clients, (v->>'tx_power')::INTEGER AS tx_power, (v->>'satisfaction')::INTEGER AS satisfaction,
        v->>'state' AS state, (v->>'rx_bytes')::BIGINT AS rx_bytes, (v->>'tx_bytes')::BIGINT AS tx_bytes,
@@ -3100,7 +3101,7 @@ COMMENT ON TABLE ha_area IS 'Home Assistant areas (rooms).';
 COMMENT ON TABLE wifi_client IS 'Every wifi and wired client the UniFi controller knew, one row per client per hourly push (ts): band (radio ng is 2.4 GHz, na 5 GHz), channel, signal_dbm, link rates in kbit/s, byte counters since association, uptime. Name the HomePods, phones and IoT devices here; join dns_query on client_ip = ip for what they talked to.';
 COMMENT ON TABLE wifi_radio IS 'The access point''s two radios per hourly push: channel, width, tx power and channel utilisation (cu_total percent of air time busy, cu_self_tx and cu_self_rx the AP''s own share). High cu_total with low self share means the neighbours are the load.';
 COMMENT ON TABLE wifi_ap IS 'The access point per hourly push: firmware, uptime, CPU and memory, uplink speed and byte counters.';
-COMMENT ON TABLE wifi_network IS 'Each wifi network (Beep on 5 GHz, Beep_2G on 2.4 GHz) per hourly push: clients, bytes moved since the AP booted, retries, errors and the average client signal.';
+COMMENT ON TABLE wifi_ap_network IS 'Each wifi network (Beep on 5 GHz, Beep_2G on 2.4 GHz) per hourly push: clients, bytes moved since the AP booted, retries, errors and the average client signal.';
 COMMENT ON TABLE wifi_neighbour_hour IS 'Neighbouring networks the AP hears, per hour, channel and width: how many and how strong (rssi above the noise floor). The congestion picture around the flat over time.';
 COMMENT ON TABLE wifi_neighbour IS 'Every neighbouring network the AP heard, once a day: BSSID, SSID, channel, width, signal and security.';
 COMMENT ON TABLE dns_query IS 'DNS queries from AdGuard Home on the Pi, counted per hour ([from_ts, to_ts)), client and domain: what each device resolved, so which services it used, when. reason starting with Filtered means blocked. The Mac (client_name MacBookPro) makes most queries. Aggregate by registrable domain (the last two labels) for a readable picture.';
