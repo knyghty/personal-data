@@ -20,6 +20,7 @@ let
       findutils
       coreutils
       curl
+      util-linux
     ];
     text = builtins.readFile ./import.sh;
   };

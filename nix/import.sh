@@ -8,7 +8,11 @@ export RCLONE_CONFIG_TIGRIS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID RCLONE_CONFIG_TIGRI
 export RCLONE_CONFIG_TIGRIS_ENDPOINT=$AWS_ENDPOINT_URL_S3
 
 rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/raw" "$dir/import/raw"
-rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/logs/queries" \
+# As the query server's user: a day's directory made by root would refuse the server's own entries until the chown.
+mkdir -p "$dir/query/logs/queries"
+chown -R personal-data-query:personal-data-query "$dir/query/logs"
+setpriv --reuid personal-data-query --regid personal-data-query --clear-groups \
+  rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/logs/queries" \
   "$dir/query/logs/queries"
 
 convert() {
