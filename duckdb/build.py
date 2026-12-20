@@ -23,7 +23,6 @@ import glob
 import hashlib
 import os
 import re
-import resource
 import sqlite3
 import sys
 import time
@@ -44,6 +43,8 @@ DATA = os.environ.get("LAKE_DATA", "lake/")
 # two more snapshots, and each snapshot makes the next catalog read slower.
 STATE = os.environ.get("BUILD_STATE", os.path.join(os.path.dirname(os.path.abspath(CATALOG)), "build_state.sqlite"))
 BATCH_BYTES = 64 << 20
+# A statement that holds at least this much memory is printed with its peak, however quick it was.
+PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
 PARTITION = re.compile(r"^-- partition: (.+)$", re.M)
 MERGE = re.compile(r"^-- merge: (.+)$", re.M)
@@ -296,14 +297,15 @@ def main() -> int:
     headers = {"sentry-trace": os.environ.get("SENTRY_TRACE", ""), "baggage": os.environ.get("SENTRY_BAGGAGE", "")}
     txn = sentry_sdk.continue_trace(headers, op="build.tables", name="build.py")
     with sentry_sdk.start_transaction(txn):
-        code = build()
+        code, peak = build()
         txn.set_status("ok" if code == 0 else "internal_error")
         # To size the machine: the build holds the most memory of anything on it.
-        txn.set_data("peak_rss_mb", telemetry.peak_mb())
+        txn.set_data("peak_rss_mb", peak)
     return code
 
 
-def build() -> int:
+def build() -> tuple[int, int]:
+    """Returns the exit status and the build's peak memory in MB."""
     with sentry_sdk.start_span(op="db.connect", name="attach catalog"):
         con = connect()
     state = State(con)
@@ -318,8 +320,12 @@ def build() -> int:
     failed: list[str] = []
     with open(SQL) as f:
         sql = f.read()
+    # Each statement's own peak, with the peak reset before it (Linux): the table that needs the memory shows as itself
+    # rather than as every table after it.
+    peak = telemetry.peak_mb()
     for stmt in statements(sql):
         started = time.monotonic()
+        telemetry.reset_peak()
         create_m, comment_m = CREATE.search(stmt), COMMENT.search(stmt)
         name = create_m.group(1) if create_m else comment_m.group(1) if comment_m else None
         # One span per table statement; comments, macros and variables are too quick to be worth one.
@@ -379,26 +385,29 @@ def build() -> int:
             con.execute("SET preserve_insertion_order = false")
         if create_m and name:
             tables.append(name)
+        stmt_peak = telemetry.peak_since_reset_mb()
+        peak = max(peak, stmt_peak)
         if span:
             span.set_data("rebuilt", name in rebuilt and not was_rebuilt)
             span.set_data("incremental", bool(MARKER.search(stmt)))
-            # The process's peak so far: the table where it jumps is the one that needs the memory.
-            span.set_data("peak_mb", telemetry.peak_mb())
+            span.set_data("peak_mb", stmt_peak)
             if len(failed) > was_failed:
                 span.set_status("internal_error")
             span.finish()
-        if (took := time.monotonic() - started) > 5:
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KB on Linux, bytes on macOS
-            print(f"  {took:.0f}s, peak {peak >> 10} MB: {stmt.splitlines()[-1][:80]}", file=sys.stderr, flush=True)
+        if (took := time.monotonic() - started) > 5 or stmt_peak >= PRINT_PEAK_MB:
+            print(f"  {took:.0f}s, peak {stmt_peak} MB: {name or stmt.splitlines()[-1][:80]}", file=sys.stderr, flush=True)
     print(f"rebuilt {len(rebuilt)} of {len(tables)} tables: {', '.join(sorted(rebuilt))}", file=sys.stderr)
     if path := os.environ.get("BUILD_FAILURES"):
         with open(path + ".tmp", "w") as f:
             f.write("".join(line + "\n" for line in failed))
         os.replace(path + ".tmp", path)
+    telemetry.reset_peak()
     with sentry_sdk.start_span(op="build.compact", name="compact"):
         compact(con, state)
     con.close()
-    return 1 if failed else 0
+    peak = max(peak, telemetry.peak_since_reset_mb())
+    print(f"build peak {peak} MB", file=sys.stderr)
+    return (1 if failed else 0), peak
 
 
 def compact(con: duckdb.DuckDBPyConnection, state: State) -> None:
