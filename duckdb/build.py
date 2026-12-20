@@ -37,7 +37,7 @@ import duckdb
 import sentry_sdk
 
 import telemetry
-from sync import secret
+from sync import use_bucket
 
 SQL =os.environ.get("TABLES_SQL", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tables.sql"))
 CATALOG = os.environ.get("LAKE_CATALOG", "lake.sqlite")
@@ -73,7 +73,7 @@ def statements(sql: str) -> list[str]:
 
 # Part of every table's key: changing it rebuilds every table, incremental ones from all their files, as after a
 # change to every statement. 2026-12-03: a full rebuild under the 1 GB build limit; 2026-12-03b: again, to measure
-# the build after reading the big Withings and DNS files with read_text.
+# the build after reading the big Withings and DNS files with read_raw.
 EPOCH = "2026-12-03b"
 
 
@@ -86,14 +86,25 @@ def key_of(text: str) -> str:
     return digest(EPOCH + text)
 
 
+# Raw JSON shrinks about 11 times in zstd or gzip (9.15 GB to 0.6 to 0.86 GB, measured 2026-12-19); a batch counts a
+# compressed file at 15 times its size, so it holds about as much JSON as a batch of plain files.
+COMPRESSED = 15
+
+
+def unpacked_size(f: str) -> int:
+    """About how many bytes of JSON `f` holds: its size, or more for a compressed file."""
+    size = os.path.getsize(f)
+    return size * COMPRESSED if f.endswith((".zst", ".gz")) else size
+
+
 def batches(files: list[str]):
     batch, size = [], 0
     for f in files:
-        if batch and size + os.path.getsize(f) > BATCH_BYTES:
+        if batch and size + unpacked_size(f) > BATCH_BYTES:
             yield batch
             batch, size = [], 0
         batch.append(f)
-        size += os.path.getsize(f)
+        size += unpacked_size(f)
     if batch:
         yield batch
 
@@ -193,7 +204,7 @@ def connect() -> duckdb.DuckDBPyConnection:
         if value := os.environ.get("DUCKDB_BUILD_" + key.upper()) or os.environ.get("DUCKDB_" + key.upper()):
             con.execute(f"SET {key} = '{value}'")
     if DATA.startswith("s3://"):
-        con.execute(secret())
+        use_bucket(con)
     # In WAL mode readers never block the build's commits, and the build never blocks readers. In the default rollback
     # mode one reader that never finishes stalls every build and, through the build's pending write, every query.
     with closing(sqlite3.connect(CATALOG, timeout=60)) as db:

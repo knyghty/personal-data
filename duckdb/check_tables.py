@@ -56,7 +56,7 @@ def check(sql: str, whole: set[str]) -> list[str]:
             for m in re.finditer(r"read_json\(\$files", code):
                 call = code[m.start() : m.start() + 400]
                 if "columns" not in call and "format = 'unstructured'" not in call and name not in INFERRED:
-                    errors.append(f"{name}: read_json($files) without columns = {{...}}: name the fields, or use read_text")
+                    errors.append(f"{name}: read_json($files) without columns = {{...}}: name the fields, or use read_raw")
             for pattern in marker.group(1).split():
                 if not pattern.startswith("raw/"):
                     errors.append(f"{name}: incremental glob {pattern} is not under raw/")

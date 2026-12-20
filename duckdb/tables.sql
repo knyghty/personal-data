@@ -4,6 +4,14 @@
 
 SET preserve_insertion_order = false;
 
+-- Each raw JSON file whole, as text: read_text for files that may be compressed (.json.zst, .json.gz) as well as plain.
+-- A table reads `content` with json_transform and only the fields it needs, one file at a time. The reader's buffers
+-- grow with maximum_object_size: 32 MB is above the largest raw file (21 MB, a Google export, 2026-12-20); 256 MB ran
+-- out of memory at the 512 MB build limit.
+CREATE OR REPLACE MACRO read_raw(files) AS TABLE
+SELECT filename, json AS content
+FROM read_json_objects(files, filename = true, format = 'unstructured', maximum_object_size = 33554432);
+
 -- build.py sets the variables: the memory (process RSS) of the build before this one and of the last daily merge of
 -- small files at their peak.
 CREATE OR REPLACE TABLE build_info AS
@@ -16,7 +24,7 @@ SELECT now() AS built_at, getvariable('previous_build_peak_mb')::INTEGER AS prev
 CREATE OR REPLACE TABLE withings_measure AS
 WITH grp AS (
   SELECT g
-  FROM read_json('raw/withings/measure/**/*.json', union_by_name = true),
+  FROM read_json('raw/withings/measure/**/*.json*', union_by_name = true),
        unnest(response.body.measuregrps) AS t(g)
   -- Drop measurement groups that are someone else's, by grpid.
   WHERE g.grpid NOT IN (8792698782)
@@ -63,19 +71,19 @@ CREATE OR REPLACE TABLE withings_heart AS
 SELECT DISTINCT to_timestamp(s.timestamp) AS ts, s.heart_rate,
        s.bloodpressure.systole AS systolic, s.bloodpressure.diastole AS diastolic,
        s.ecg.afib AS afib, s.ecg.signalid AS signalid, s.model, s.deviceid
-FROM read_json('raw/withings/heart/**/*.json', union_by_name = true),
+FROM read_json('raw/withings/heart/**/*.json*', union_by_name = true),
      unnest(response.body.series) AS t(s);
 
 CREATE OR REPLACE TABLE withings_ecg AS
 SELECT request.record.ecg.signalid AS signalid, to_timestamp(request.record.timestamp) AS ts,
        response.body.sampling_frequency AS hz, response.body.signal AS signal, response.body.wearposition AS wear_position
-FROM read_json('raw/withings/heart_signal/**/*.json', union_by_name = true)
+FROM read_json('raw/withings/heart_signal/**/*.json*', union_by_name = true)
 QUALIFY row_number() OVER (PARTITION BY signalid ORDER BY fetched_at DESC) = 1;
 
 CREATE OR REPLACE TABLE withings_sleep_night AS
 WITH n AS (
   SELECT unnest(response.body.series) AS n
-  FROM read_json('raw/withings/sleep_summary/**/*.json', union_by_name = true)
+  FROM read_json('raw/withings/sleep_summary/**/*.json*', union_by_name = true)
 )
 SELECT n.id, n.date::DATE AS wake_date, to_timestamp(n.startdate) AS in_bed, to_timestamp(n.enddate) AS out_of_bed,
        n.model, n.data.total_timeinbed / 3600.0 AS in_bed_h, n.data.total_sleep_time / 3600.0 AS asleep_h,
@@ -94,14 +102,14 @@ QUALIFY row_number() OVER (PARTITION BY n.id ORDER BY n.modified DESC) = 1;
 -- Read like withings_intraday below: read_json took 450 MB for 23 MB of files.
 -- Withings names a file by the start of its 24 hours and writes it again as the day fills, so each of these three
 -- reads only new and changed files into a staging table, a file's rows replacing the ones read from it before.
--- incremental: raw/withings/sleep/**/*.json
+-- incremental: raw/withings/sleep/**/*.json*
 -- replace: filename
 CREATE OR REPLACE TABLE staging.withings_sleep_stage_file AS
 WITH s AS (
   SELECT unnest(json_transform(content, '{"response": {"body": {"series": [{"startdate": "BIGINT", "enddate": "BIGINT",
     "state": "BIGINT", "model": "VARCHAR"}]}}}').response.body.series) AS s,
          filename
-  FROM read_text($files)
+  FROM read_raw($files)
 )
 SELECT DISTINCT to_timestamp(s.startdate) AS start_ts, to_timestamp(s.enddate) AS end_ts,
        (s.enddate - s.startdate) / 60 AS minutes, s.state, s.model, filename
@@ -110,7 +118,7 @@ FROM s;
 CREATE OR REPLACE TABLE withings_sleep_stage AS
 SELECT DISTINCT * EXCLUDE (filename) FROM staging.withings_sleep_stage_file;
 
--- incremental: raw/withings/sleep/**/*.json
+-- incremental: raw/withings/sleep/**/*.json*
 -- replace: filename
 CREATE OR REPLACE TABLE staging.withings_sleep_minute_file AS
 WITH s AS (
@@ -118,7 +126,7 @@ WITH s AS (
     "rr": "MAP(VARCHAR, DOUBLE)", "snoring": "MAP(VARCHAR, DOUBLE)", "rmssd": "MAP(VARCHAR, DOUBLE)",
     "sdnn_1": "MAP(VARCHAR, DOUBLE)", "mvt_score": "MAP(VARCHAR, DOUBLE)"}]}}}').response.body.series) AS s,
          filename
-  FROM read_text($files)
+  FROM read_raw($files)
 )
 SELECT DISTINCT to_timestamp(e.key::BIGINT) AS ts, e.value AS hr, s.rr[e.key] AS rr, s.snoring[e.key] AS snoring,
        s.rmssd[e.key] AS rmssd, s.sdnn_1[e.key] AS sdnn, s.mvt_score[e.key] AS movement, s.model, filename
@@ -128,16 +136,16 @@ CREATE OR REPLACE TABLE withings_sleep_minute AS
 SELECT DISTINCT * EXCLUDE (filename) FROM staging.withings_sleep_minute_file;
 
 -- read_json holds every file it reads parsed at once, and infers a struct per file: 40 MB of these files took 1.4 GB.
--- read_text and json_transform to just the fields needed parse one file at a time; the series map is unnested
+-- read_raw and json_transform to just the fields needed parse one file at a time; the series map is unnested
 -- in the select list, so no row carries the whole file.
--- incremental: raw/withings/intraday_activity/**/*.json
+-- incremental: raw/withings/intraday_activity/**/*.json*
 -- replace: filename
 CREATE OR REPLACE TABLE staging.withings_intraday_file AS
 WITH e AS (
   SELECT unnest(map_entries(json_transform(content, '{"response": {"body": {"series":
     "MAP(VARCHAR, STRUCT(duration BIGINT, heart_rate BIGINT, steps BIGINT, calories DOUBLE, distance DOUBLE, elevation BIGINT, sdnn1 BIGINT, rmssd BIGINT, hrv_quality BIGINT, spo2_auto BIGINT, model VARCHAR))"
     }}}').response.body.series)) AS e, filename
-  FROM read_text($files)
+  FROM read_raw($files)
 )
 SELECT DISTINCT to_timestamp(e.key::BIGINT) AS ts, e.value.duration AS duration_s,
        e.value.heart_rate AS hr, e.value.steps AS steps, e.value.calories AS kcal,
@@ -155,7 +163,7 @@ SELECT a.date::DATE AS day, a.model, a.steps, a.distance AS distance_m, a.elevat
        a.calories AS active_kcal, a.totalcalories AS total_kcal,
        a.hr_average AS hr_avg, a.hr_min, a.hr_max,
        a.hr_zone_0 AS hr_zone_0_s, a.hr_zone_1 AS hr_zone_1_s, a.hr_zone_2 AS hr_zone_2_s, a.hr_zone_3 AS hr_zone_3_s
-FROM read_json('raw/withings/activity/**/*.json', union_by_name = true),
+FROM read_json('raw/withings/activity/**/*.json*', union_by_name = true),
      unnest(response.body.activities) AS t(a)
 QUALIFY row_number() OVER (PARTITION BY a.date, a.model ORDER BY a.modified DESC) = 1;
 
@@ -166,7 +174,7 @@ SELECT w.id, w.category, to_timestamp(w.startdate) AS start_ts, to_timestamp(w.e
        w.data.hr_average AS hr_avg, w.data.hr_min, w.data.hr_max,
        w.data.hr_zone_0 AS hr_zone_0_s, w.data.hr_zone_1 AS hr_zone_1_s, w.data.hr_zone_2 AS hr_zone_2_s, w.data.hr_zone_3 AS hr_zone_3_s,
        w.data.spo2_average AS spo2_avg
-FROM read_json('raw/withings/workouts/**/*.json', union_by_name = true),
+FROM read_json('raw/withings/workouts/**/*.json*', union_by_name = true),
      unnest(response.body.series) AS t(w)
 QUALIFY row_number() OVER (PARTITION BY w.id ORDER BY w.modified DESC) = 1;
 
@@ -175,7 +183,7 @@ QUALIFY row_number() OVER (PARTITION BY w.id ORDER BY w.modified DESC) = 1;
 -- Every registry file is a whole snapshot and only the newest counts, so only that one is read, with the fields named:
 -- one file alone cannot tell the type of a field that is null in every row.
 
-SET VARIABLE ha_entity_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_entity/**/*.json') FROM glob('raw/home_assistant/registry_entity/**/*.json'));
+SET VARIABLE ha_entity_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_entity/**/*.json*') FROM glob('raw/home_assistant/registry_entity/**/*.json*'));
 
 CREATE OR REPLACE TABLE ha_entity AS
 SELECT e.entity_id, e.platform, coalesce(e.name, e.original_name) AS name, e.device_id, e.area_id,
@@ -183,14 +191,14 @@ SELECT e.entity_id, e.platform, coalesce(e.name, e.original_name) AS name, e.dev
 FROM read_json(getvariable('ha_entity_file'), columns = {response: 'STRUCT(entity_id VARCHAR, platform VARCHAR, name VARCHAR, original_name VARCHAR, device_id VARCHAR, area_id VARCHAR, disabled_by VARCHAR, hidden_by VARCHAR, unique_id VARCHAR, entity_category VARCHAR)[]'}),
      unnest(response) AS t(e);
 
-SET VARIABLE ha_device_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_device/**/*.json') FROM glob('raw/home_assistant/registry_device/**/*.json'));
+SET VARIABLE ha_device_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_device/**/*.json*') FROM glob('raw/home_assistant/registry_device/**/*.json*'));
 
 CREATE OR REPLACE TABLE ha_device AS
 SELECT d.id AS device_id, coalesce(d.name_by_user, d.name) AS name, d.manufacturer, d.model, d.area_id, d.sw_version
 FROM read_json(getvariable('ha_device_file'), columns = {response: 'STRUCT(id VARCHAR, name_by_user VARCHAR, name VARCHAR, manufacturer VARCHAR, model VARCHAR, area_id VARCHAR, sw_version VARCHAR)[]'}),
      unnest(response) AS t(d);
 
-SET VARIABLE ha_area_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_area/**/*.json') FROM glob('raw/home_assistant/registry_area/**/*.json'));
+SET VARIABLE ha_area_file = (SELECT coalesce(max(file), 'raw/home_assistant/registry_area/**/*.json*') FROM glob('raw/home_assistant/registry_area/**/*.json*'));
 
 CREATE OR REPLACE TABLE ha_area AS
 SELECT a.area_id, a.name, a.floor_id
@@ -198,7 +206,7 @@ FROM read_json(getvariable('ha_area_file'), columns = {response: 'STRUCT(area_id
      unnest(response) AS t(a);
 
 -- History and statistics windows overlap, so later files replace rows with the same key.
--- incremental: raw/home_assistant/history/**/*.json
+-- incremental: raw/home_assistant/history/**/*.json*
 -- merge: entity_id, ts
 -- partition: year(ts), month(ts)
 CREATE OR REPLACE TABLE ha_history AS
@@ -208,7 +216,7 @@ FROM read_json($files, union_by_name = true),
      unnest(response) AS t(entity_rows), unnest(entity_rows) AS u(s)
 QUALIFY row_number() OVER (PARTITION BY s.entity_id, s.last_updated ORDER BY fetched_at DESC) = 1;
 
--- incremental: raw/home_assistant/statistics/**/*.json
+-- incremental: raw/home_assistant/statistics/**/*.json*
 -- merge: statistic_id, hour
 CREATE OR REPLACE TABLE ha_statistics AS
 SELECT s.key AS statistic_id, to_timestamp(r.start / 1000) AS hour,
@@ -221,7 +229,7 @@ QUALIFY row_number() OVER (PARTITION BY s.key, r.start ORDER BY fetched_at DESC)
 
 -- Only files not read before; an entry already in the table, from an hour that overlaps, is not added again. The
 -- fields are named because an hour's file alone may lack some of them.
--- incremental: raw/home_assistant/logbook/**/*.json
+-- incremental: raw/home_assistant/logbook/**/*.json*
 -- first: ts, entity_id, name, state, message, source, domain, context_entity_id, context_name
 CREATE OR REPLACE TABLE ha_logbook AS
 SELECT DISTINCT l."when"::TIMESTAMPTZ AS ts, l.entity_id, l.name, l.state, l.message, l.source, l.domain,
@@ -260,7 +268,7 @@ ORDER BY 1;
 -- Each wifi table reads only the pushes it has not read before (`$files`) and merges them in by its key, so an hour's
 -- build costs one push however many there have been; a push stored twice replaces its own rows.
 -- Signal is in dBm; rssi is the controller's signal above the noise floor; rates are kbit/s.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, mac
 CREATE OR REPLACE TABLE wifi_client AS
 SELECT sent_at::TIMESTAMPTZ AS ts, c->>'mac' AS mac, coalesce(c->>'name', c->>'hostname') AS name, c->>'hostname' AS hostname,
@@ -278,7 +286,7 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, mac ORDER BY ts) = 1;
 
 -- One row per access point radio per push: the channel it was on and how busy the air was.
 -- cu_total is the channel utilisation in percent, cu_self_tx and cu_self_rx the share that was the AP's own traffic.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, ap, radio
 CREATE OR REPLACE TABLE wifi_radio AS
 WITH d AS (
@@ -297,7 +305,7 @@ FROM d, unnest(from_json(dev->'radio_table_stats', '["JSON"]')) AS t(s),
 QUALIFY row_number() OVER (PARTITION BY sent_at, ap, radio ORDER BY ts) = 1;
 
 -- One row per access point per push: uptime, load and the wired uplink.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, mac
 CREATE OR REPLACE TABLE wifi_ap AS
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, dev->>'mac' AS mac, dev->>'model' AS model, dev->>'version' AS firmware,
@@ -313,7 +321,7 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, mac ORDER BY ts) = 1;
 
 -- One row per wifi network (SSID) per radio per push, with the bytes the AP moved on it since it booted.
 -- Not wifi_network: that is the Mac's table of networks it joined, further down, which replaced this one every build.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, ap, essid, radio
 CREATE OR REPLACE TABLE wifi_ap_network AS
 SELECT sent_at::TIMESTAMPTZ AS ts, dev->>'name' AS ap, v->>'essid' AS essid, v->>'radio' AS radio, (v->>'channel')::INTEGER AS channel,
@@ -328,7 +336,7 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, ap, essid, radio ORDER BY ts) =
 
 -- The networks the AP hears around the flat, summarised per channel and width every hour. rssi is above the noise floor,
 -- so 40 is a strong neighbour and 10 a faint one. radio ng is 2.4 GHz, na 5 GHz.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, radio, channel, width_mhz
 CREATE OR REPLACE TABLE wifi_neighbour_hour AS
 SELECT sent_at::TIMESTAMPTZ AS ts, n.radio, n.channel, n.bw AS width_mhz, n.count, n.max_rssi, n.mean_rssi
@@ -340,7 +348,7 @@ FROM read_json($files,
 QUALIFY row_number() OVER (PARTITION BY sent_at, n.radio, n.channel, n.bw ORDER BY ts) = 1;
 
 -- Every neighbouring network the AP heard, once a day (the first push after midnight carries the full list).
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- merge: ts, bssid, channel
 CREATE OR REPLACE TABLE wifi_neighbour AS
 SELECT sent_at::TIMESTAMPTZ AS ts, n->>'bssid' AS bssid, n->>'essid' AS essid, (n->>'channel')::INTEGER AS channel,
@@ -359,16 +367,16 @@ QUALIFY row_number() OVER (PARTITION BY sent_at, bssid, channel ORDER BY ts) = 1
 -- query row, held them all and ran out of memory. Then parse only those files and unnest in the select list; a lateral
 -- unnest in FROM ran out of memory on its own at 1 GB. Filter the files with a list: a semi join on filename held every
 -- file's content.
--- read_text and json_transform rather than read_json, which holds every file it reads parsed at once.
+-- read_raw and json_transform rather than read_json, which holds every file it reads parsed at once.
 -- Only pushes not read before: a push replaces the rows of the window it covers, so the latest push per window wins.
--- incremental: raw/network/push/**/*.json
+-- incremental: raw/network/push/**/*.json*
 -- replace: from_ts
 CREATE OR REPLACE TABLE dns_query AS
 WITH latest AS (
   SELECT filename
   FROM (SELECT filename, json_extract_string(content, '$.adguard.since') AS since,
                json_extract_string(content, '$.sent_at') AS sent_at
-        FROM read_text($files))
+        FROM read_raw($files))
   QUALIFY row_number() OVER (PARTITION BY since ORDER BY sent_at DESC) = 1
 ), push AS (
   SELECT j.adguard.since, j.adguard."until", j.clients, unnest(j.adguard.queries) AS q
@@ -376,7 +384,7 @@ WITH latest AS (
           "adguard": {"since": "VARCHAR", "until": "VARCHAR", "raw_count": "INTEGER", "truncated": "BOOLEAN",
                       "queries": [{"client": "VARCHAR", "domain": "VARCHAR", "type": "VARCHAR", "status": "VARCHAR",
                                    "reason": "VARCHAR", "cached": "BOOLEAN", "count": "INTEGER"}]}}') AS j
-        FROM read_text($files)
+        FROM read_raw($files)
         WHERE list_contains((SELECT list(filename) FROM latest), filename))
 )
 SELECT since::TIMESTAMPTZ AS from_ts, "until"::TIMESTAMPTZ AS to_ts, q.client AS client_ip,
@@ -391,7 +399,7 @@ FROM push;
 -- The forecast files win over the ERA5 archive backfill where they overlap.
 -- Each file is read once into a staging table, with the fields named because one file alone may lack some; the table
 -- then takes each hour's best row in one sort.
--- incremental: raw/weather/open_meteo/**/*.json raw/weather/open_meteo_archive/**/*.json
+-- incremental: raw/weather/open_meteo/**/*.json* raw/weather/open_meteo_archive/**/*.json*
 CREATE OR REPLACE TABLE staging.weather_hour_file AS
 SELECT fetched_at, filename LIKE '%/open_meteo_archive/%' AS from_archive,
        request.location.latitude AS lat, request.location.longitude AS lon,
@@ -423,7 +431,7 @@ SELECT time::TIMESTAMP AT TIME ZONE 'UTC' AS hour, * EXCLUDE (time, fetched_at, 
 FROM staging.weather_hour_file
 QUALIFY hour IS DISTINCT FROM lag(hour) OVER (ORDER BY hour, from_archive, fetched_at DESC);
 
--- incremental: raw/weather/open_meteo_air_quality/**/*.json
+-- incremental: raw/weather/open_meteo_air_quality/**/*.json*
 CREATE OR REPLACE TABLE staging.weather_air_quality_file AS
 SELECT fetched_at, unnest(response.hourly.time) AS time,
          unnest(response.hourly.pm2_5) AS pm2_5, unnest(response.hourly.pm10) AS pm10,
@@ -450,7 +458,7 @@ FROM staging.weather_air_quality_file
 QUALIFY hour IS DISTINCT FROM lag(hour) OVER (ORDER BY hour, fetched_at DESC);
 
 -- Days are UTC days; for local days group weather_hour by (hour AT TIME ZONE 'Europe/Amsterdam')::DATE.
--- incremental: raw/weather/open_meteo_daily/**/*.json raw/weather/open_meteo_archive/**/*.json
+-- incremental: raw/weather/open_meteo_daily/**/*.json* raw/weather/open_meteo_archive/**/*.json*
 CREATE OR REPLACE TABLE staging.weather_day_file AS
 SELECT fetched_at, filename LIKE '%/open_meteo_archive/%' AS from_archive, unnest(response.daily.time) AS time,
          unnest(response.daily.sunrise) AS sunrise, unnest(response.daily.sunset) AS sunset,
@@ -478,7 +486,7 @@ FROM staging.weather_day_file
 QUALIFY day_utc IS DISTINCT FROM lag(day_utc) OVER (ORDER BY day_utc, from_archive, fetched_at DESC);
 
 -- Only files not read before, merged in by time: a later fetch replaces an earlier one.
--- incremental: raw/weather/open_meteo/**/*.json
+-- incremental: raw/weather/open_meteo/**/*.json*
 -- merge: ts
 CREATE OR REPLACE TABLE weather_current AS
 SELECT response.current.time::TIMESTAMP AT TIME ZONE 'UTC' AS ts, response.current.temperature_2m AS temp_c,
@@ -499,7 +507,7 @@ QUALIFY row_number() OVER (PARTITION BY ts ORDER BY fetched_at DESC) = 1;
 
 -- timestamp_measured is the end of the hour a value averages; hour is its start. The API gives no units.
 -- Only files not read before, merged in by station, component and hour: a later file's value replaces the earlier one.
--- incremental: raw/luchtmeetnet/measurement/**/*.json raw/luchtmeetnet/lki/**/*.json
+-- incremental: raw/luchtmeetnet/measurement/**/*.json* raw/luchtmeetnet/lki/**/*.json*
 -- merge: station, component, hour
 CREATE OR REPLACE TABLE air_quality_measured_hour AS
 SELECT m.station_number AS station, m.formula AS component, m.timestamp_measured - INTERVAL 1 HOUR AS hour, m.value,
@@ -515,7 +523,7 @@ SELECT regexp_extract(request->>'url', '/stations/([^/]+)', 1) AS station, respo
        response.data.type AS type, response.data.municipality AS municipality, response.data.organisation AS organisation,
        response.data.geometry.coordinates[2] AS lat, response.data.geometry.coordinates[1] AS lon,
        response.data.components AS components
-FROM read_json('raw/luchtmeetnet/station/**/*.json', union_by_name = true)
+FROM read_json('raw/luchtmeetnet/station/**/*.json*', union_by_name = true)
 QUALIFY row_number() OVER (PARTITION BY station ORDER BY fetched_at DESC) = 1;
 
 -- Apple Health -------------------------------------------------------------------
@@ -526,7 +534,7 @@ QUALIFY row_number() OVER (PARTITION BY station ORDER BY fetched_at DESC) = 1;
 
 CREATE SCHEMA IF NOT EXISTS staging;
 
--- incremental: raw/apple_health/new-automation/**/*.json raw/apple_health/personal-data-sync-health/**/*.json raw/apple_health/personal-data-sync-nutrition/**/*.json
+-- incremental: raw/apple_health/new-automation/**/*.json* raw/apple_health/personal-data-sync-health/**/*.json* raw/apple_health/personal-data-sync-nutrition/**/*.json*
 CREATE OR REPLACE TABLE staging.apple_metric AS
 SELECT m.name, m.units, filename, p->>'source' AS source,
        p->>'date' AS date, (p->>'qty')::DOUBLE AS qty,
@@ -540,7 +548,7 @@ FROM read_json($files,
                filename = true, maximum_object_size = 67108864),
      unnest(data.metrics) AS t(m), unnest(m.data) AS u(p);
 
--- incremental: raw/apple_health/personal-data-sync-workouts/**/*.json
+-- incremental: raw/apple_health/personal-data-sync-workouts/**/*.json*
 -- Parse each workout once into the fields needed: every w->>'x' would parse the whole workout, route included.
 CREATE OR REPLACE TABLE staging.apple_workout AS
 WITH w AS (
@@ -562,16 +570,16 @@ SELECT w.id, filename, w.name,
        w.activities[1].metrics.heartRateMaximum.qty AS hr_max, w.isIndoor AS indoor, w.source.name AS source
 FROM w;
 
--- Only each workout's id and route, typed, with read_text and json_transform: read_json with the workouts as JSON
+-- Only each workout's id and route, typed, with read_raw and json_transform: read_json with the workouts as JSON
 -- held its 128 MB read buffers and every route as text besides, and ran out of memory at 512 MB.
 -- Unnest in the select list: a lateral unnest copies the whole workout into every point.
--- incremental: raw/apple_health/personal-data-sync-workouts/**/*.json
+-- incremental: raw/apple_health/personal-data-sync-workouts/**/*.json*
 CREATE OR REPLACE TABLE staging.apple_workout_route AS
 WITH w AS (
   SELECT filename, unnest(json_transform(content, '{"data": {"workouts": [{"id": "VARCHAR", "route": [{
     "timestamp": "VARCHAR", "latitude": "DOUBLE", "longitude": "DOUBLE", "altitude": "DOUBLE", "speed": "DOUBLE",
     "course": "DOUBLE", "horizontalAccuracy": "DOUBLE"}]}]}}').data.workouts) AS w
-  FROM read_text($files)
+  FROM read_raw($files)
 ), r AS (
   SELECT w.id AS workout_id, filename, unnest(w.route) AS r FROM w
 )
@@ -637,7 +645,7 @@ SELECT strptime(e->>'start', '%Y-%m-%d %H:%M:%S %z') AS start_ts, strptime(e->>'
        e->>'classification' AS classification, (e->>'averageHeartRate')::DOUBLE AS hr_avg,
        (e->>'samplingFrequency')::DOUBLE AS hz, (e->>'numberOfVoltageMeasurements')::BIGINT AS samples,
        from_json(e->'voltageMeasurements', '["JSON"]') AS voltages, e->>'source' AS source
-FROM read_json('raw/apple_health/personal-data-sync-ecg/**/*.json',
+FROM read_json('raw/apple_health/personal-data-sync-ecg/**/*.json*',
                columns = {data: 'STRUCT(ecg JSON[])'},
                filename = true, union_by_name = true, maximum_object_size = 67108864),
      unnest(data.ecg) AS t(e)
@@ -647,7 +655,7 @@ CREATE OR REPLACE TABLE apple_state_of_mind AS
 SELECT s->>'id' AS id, (s->>'start')::TIMESTAMPTZ AS ts, s->>'kind' AS kind,
        (s->>'valence')::DOUBLE AS valence, s->>'valenceClassification' AS classification,
        s->'labels' AS labels, s->'associations' AS associations
-FROM read_json('raw/apple_health/personal-data-sync-state-of-mind/**/*.json',
+FROM read_json('raw/apple_health/personal-data-sync-state-of-mind/**/*.json*',
                columns = {data: 'STRUCT(stateOfMind JSON[])'}, filename = true, union_by_name = true),
      unnest(data.stateOfMind) AS t(s)
 QUALIFY row_number() OVER (PARTITION BY s->>'id' ORDER BY filename DESC) = 1;
@@ -655,7 +663,7 @@ QUALIFY row_number() OVER (PARTITION BY s->>'id' ORDER BY filename DESC) = 1;
 CREATE OR REPLACE TABLE apple_medication AS
 SELECT m->>'displayText' AS medication, strptime(m->>'scheduledDate', '%Y-%m-%d %H:%M:%S %z') AS scheduled_ts,
        m->>'status' AS status, m->'scheduledDosage' AS dose, m->>'units' AS units
-FROM read_json('raw/apple_health/personal-data-sync-medications/**/*.json',
+FROM read_json('raw/apple_health/personal-data-sync-medications/**/*.json*',
                columns = {data: 'STRUCT(medications JSON[])'}, filename = true, union_by_name = true),
      unnest(data.medications) AS t(m)
 QUALIFY row_number() OVER (PARTITION BY m->>'scheduledDate', m->>'displayText' ORDER BY filename DESC) = 1;
@@ -669,14 +677,14 @@ SELECT fetched_at::DATE AS day, json_keys(a)[1] AS kind, (a->json_keys(a)[1]->>'
        (a->json_keys(a)[1]->'balance'->>'value')::DECIMAL(14,2) AS balance, a->json_keys(a)[1]->>'status' AS status,
        (SELECT x->>'value' FROM unnest(from_json(a->json_keys(a)[1]->'alias', '["JSON"]')) AS t(x) WHERE x->>'type' = 'IBAN' LIMIT 1) AS iban,
        fetched_at
-FROM read_json(['raw/bunq/monetary_account/**/*.json', 'raw/bunq_business/monetary_account/**/*.json'],
+FROM read_json(['raw/bunq/monetary_account/**/*.json*', 'raw/bunq_business/monetary_account/**/*.json*'],
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(a)
 QUALIFY row_number() OVER (PARTITION BY day, account_id ORDER BY fetched_at DESC) = 1;
 
 -- Only files not read before, merged in by id: a later file's copy of a payment replaces the earlier one.
--- incremental: raw/bunq/payment/**/*.json raw/bunq_business/payment/**/*.json
+-- incremental: raw/bunq/payment/**/*.json* raw/bunq_business/payment/**/*.json*
 -- merge: id
 CREATE OR REPLACE TABLE bunq_payment AS
 SELECT (p->>'id')::BIGINT AS id, (p->>'created')::TIMESTAMP AT TIME ZONE 'UTC' AS ts,
@@ -693,7 +701,7 @@ FROM read_json($files,
 QUALIFY row_number() OVER (PARTITION BY p->>'id' ORDER BY filename DESC) = 1;
 
 -- Only files not read before, merged in by id, like bunq_payment.
--- incremental: raw/bunq/mastercard_action/**/*.json raw/bunq_business/mastercard_action/**/*.json
+-- incremental: raw/bunq/mastercard_action/**/*.json* raw/bunq_business/mastercard_action/**/*.json*
 -- merge: id
 CREATE OR REPLACE TABLE bunq_card_action AS
 SELECT (m->>'id')::BIGINT AS id, (m->>'created')::TIMESTAMP AT TIME ZONE 'UTC' AS ts,
@@ -752,7 +760,7 @@ SELECT 'sent' AS direction, (r->>'id')::BIGINT AS id, (r->>'created')::TIMESTAMP
        r->'amount_inquired'->>'currency' AS currency, r->>'status' AS status, r->>'description' AS description,
        r->'counterparty_alias'->>'display_name' AS counterparty,
        try_cast(r->>'time_responded' AS TIMESTAMP) AT TIME ZONE 'UTC' AS responded_ts
-FROM read_json('raw/bunq*/request_inquiry/**/*.json',
+FROM read_json('raw/bunq*/request_inquiry/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(item), (SELECT item->'RequestInquiry') AS u(r)
@@ -764,7 +772,7 @@ SELECT 'received', (r->>'id')::BIGINT, (r->>'created')::TIMESTAMP AT TIME ZONE '
        r->'amount_inquired'->>'currency', r->>'status', r->>'description',
        r->'counterparty_alias'->>'display_name',
        try_cast(r->>'time_responded' AS TIMESTAMP) AT TIME ZONE 'UTC'
-FROM read_json(['raw/bunq/request_response/**/*.json', 'raw/bunq_business/request_response/**/*.json'],
+FROM read_json(['raw/bunq/request_response/**/*.json*', 'raw/bunq_business/request_response/**/*.json*'],
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(item), (SELECT item->'RequestResponse') AS u(r)
@@ -775,7 +783,7 @@ SELECT (i->>'id')::BIGINT AS id, try_cast(i->>'invoice_date' AS DATE) AS invoice
        i->>'status' AS status, (i->'total_vat_inclusive'->>'value')::DECIMAL(14,2) AS total, i->'total_vat_inclusive'->>'currency' AS currency,
        i->>'description' AS description, i->'group' AS items,
        CASE WHEN filename LIKE 'raw/bunq_business/%' THEN 'business' ELSE 'personal' END AS user
-FROM read_json(['raw/bunq/invoice/**/*.json', 'raw/bunq_business/invoice/**/*.json'],
+FROM read_json(['raw/bunq/invoice/**/*.json*', 'raw/bunq_business/invoice/**/*.json*'],
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(item), (SELECT item->'Invoice') AS u(i)
@@ -794,12 +802,12 @@ SELECT key AS product_id, p->>'name' AS name, p->>'symbol' AS symbol, p->>'isin'
        p->>'currency' AS currency, p->>'productType' AS product_type, p->>'exchangeId' AS exchange_id,
        (p->>'closePrice')::DOUBLE AS close_price, try_cast(p->>'closePriceDate' AS DATE) AS close_price_date,
        (p->>'active')::BOOLEAN AS active, p AS raw, fetched_at
-FROM read_json('raw/degiro*/product/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data JSON)'}),
+FROM read_json('raw/degiro*/product/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data JSON)'}),
      unnest(json_keys(response.data)) AS t(key), (SELECT response.data->('$."' || key || '"')) AS u(p)
 QUALIFY row_number() OVER (PARTITION BY product_id ORDER BY fetched_at DESC) = 1;
 
 -- Each portfolio file is read once into two staging tables: its positions and its totals.
--- incremental: raw/degiro*/portfolio/**/*.json
+-- incremental: raw/degiro*/portfolio/**/*.json*
 CREATE OR REPLACE TABLE staging.degiro_position_file AS
 WITH f AS (
   SELECT degiro_account(filename) AS account, fetched_at, r->>'id' AS position_id, e->>'name' AS name, e->'value' AS value
@@ -826,7 +834,7 @@ FROM staging.degiro_position_file p LEFT JOIN degiro_product d ON d.product_id =
 QUALIFY row_number() OVER (PARTITION BY p.account, p.day, p.position_id ORDER BY p.fetched_at DESC) = 1
 ORDER BY account, day, position_id;
 
--- incremental: raw/degiro*/portfolio/**/*.json
+-- incremental: raw/degiro*/portfolio/**/*.json*
 CREATE OR REPLACE TABLE staging.degiro_total_file AS
 WITH f AS (
   SELECT degiro_account(filename) AS account, fetched_at, e->>'name' AS name, e->'value' AS value
@@ -870,7 +878,7 @@ WITH x AS (
          (x->>'autoFxFeeInBaseCurrency')::DOUBLE AS fx_fee_eur, (x->>'totalPlusAllFeesInBaseCurrency')::DOUBLE AS total_with_fees_eur,
          (x->>'fxRate')::DOUBLE AS fx_rate, (x->>'orderTypeId')::INT AS order_type_id, (x->>'transactionTypeId')::INT AS transaction_type_id,
          x->>'counterParty' AS counter_party, x->>'tradingVenue' AS trading_venue, (x->>'transfered')::BOOLEAN AS transferred, x AS raw
-  FROM read_json('raw/degiro*/transaction/**/*.json', filename = true,
+  FROM read_json('raw/degiro*/transaction/**/*.json*', filename = true,
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data JSON[])'}),
        unnest(response.data) AS t(x)
 )
@@ -887,7 +895,7 @@ WITH m AS (
          try_cast(m->>'valueDate' AS TIMESTAMPTZ) AS value_date,
          m->>'type' AS type, m->>'description' AS description, m->>'currency' AS currency, (m->>'change')::DOUBLE AS change,
          (m->'balance'->>'total')::DOUBLE AS balance, m->>'productId' AS product_id, m AS raw
-  FROM read_json('raw/degiro*/account_overview/**/*.json', filename = true,
+  FROM read_json('raw/degiro*/account_overview/**/*.json*', filename = true,
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data STRUCT(cashMovements JSON[]))'}),
        unnest(response.data.cashMovements) AS t(m)
 )
@@ -909,14 +917,14 @@ CREATE OR REPLACE MACRO ibkr_ts(s) AS
 CREATE OR REPLACE MACRO ibkr_num(s) AS try_cast(nullif(s, '') AS DOUBLE);
 
 -- Each statement file is read once and its rows added.
--- incremental: raw/ibkr/statement/**/*.json
+-- incremental: raw/ibkr/statement/**/*.json*
 CREATE OR REPLACE TABLE ibkr_row AS
 -- One json_transform per file into typed lists, then select-list unnests. Parsing each statement or section with the
 -- JSON functions (json_keys, json_each, from_json) ran out of memory at 1 GB on 1.6 MB of reports: every call keeps a
 -- parse arena alive for the whole chunk.
 WITH f AS (
   SELECT filename, json_transform(content, '{"fetched_at": "TIMESTAMPTZ", "response": {"statements": [{"accountId": "VARCHAR", "fromDate": "VARCHAR", "toDate": "VARCHAR", "sections": "MAP(VARCHAR, JSON[])"}]}}') AS d
-  FROM read_text($files)
+  FROM read_raw($files)
 ), s AS (
   SELECT filename, d.fetched_at AS fetched_at, unnest(d.response.statements) AS st FROM f
 ), k AS (
@@ -1016,7 +1024,7 @@ QUALIFY row_number() OVER (PARTITION BY conid ORDER BY fetched_at DESC) = 1;
 
 CREATE OR REPLACE TABLE steam_game AS
 SELECT (g->>'appid')::INT AS appid, g->>'name' AS name, (g->>'has_community_visible_stats')::BOOLEAN AS has_stats
-FROM read_json('raw/steam/owned_games/**/*.json',
+FROM read_json('raw/steam/owned_games/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(response STRUCT(games JSON[]))'},
                filename = true),
      unnest(response.response.games) AS t(g)
@@ -1027,7 +1035,7 @@ QUALIFY row_number() OVER (PARTITION BY appid ORDER BY filename DESC) = 1;
 CREATE OR REPLACE TABLE steam_playtime_hour AS
 WITH snap AS (
   SELECT fetched_at, (g->>'appid')::INT AS appid, g->>'name' AS name, (g->>'playtime_forever')::INT AS forever
-  FROM read_json('raw/steam/recently_played/**/*.json',
+  FROM read_json('raw/steam/recently_played/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(response STRUCT(games JSON[]))'},
                  filename = true),
        unnest(response.response.games) AS t(g)
@@ -1044,7 +1052,7 @@ CREATE OR REPLACE TABLE steam_achievement AS
 WITH a AS (
   SELECT (request->'params'->>'appid')::INT AS appid, response.playerstats.gameName AS game, filename,
          unnest(response.playerstats.achievements) AS a
-  FROM read_json('raw/steam/achievements/**/*.json',
+  FROM read_json('raw/steam/achievements/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(playerstats STRUCT("gameName" VARCHAR, achievements JSON[]))'},
                  filename = true)
 )
@@ -1055,7 +1063,7 @@ QUALIFY row_number() OVER (PARTITION BY appid, apiname ORDER BY filename DESC) =
 
 CREATE OR REPLACE TABLE steam_presence AS
 SELECT fetched_at AS ts, (p->>'personastate')::INT AS personastate, p->>'gameid' AS gameid, p->>'gameextrainfo' AS game
-FROM read_json('raw/steam/summary/**/*.json',
+FROM read_json('raw/steam/summary/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(response STRUCT(players JSON[]))'}),
      unnest(response.response.players) AS t(p);
 
@@ -1067,7 +1075,7 @@ FROM read_json('raw/steam/summary/**/*.json',
 CREATE OR REPLACE TABLE lastfm_scrobble AS
 WITH f AS (
   SELECT fetched_at, if(filename LIKE '%/recent_tracks/%', response->'recenttracks'->'track', response) AS t
-  FROM read_json('raw/lastfm/**/*.json',
+  FROM read_json('raw/lastfm/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'}, filename = true)
   WHERE filename LIKE '%/recent_tracks/%' OR filename LIKE '%/scrobble/%'
 ), s AS (
@@ -1085,7 +1093,7 @@ QUALIFY row_number() OVER (PARTITION BY ts, artist, track ORDER BY fetched_at DE
 CREATE OR REPLACE TABLE lastfm_loved AS
 WITH f AS (
   SELECT fetched_at, response.lovedtracks.track AS t
-  FROM read_json('raw/lastfm/loved_tracks/**/*.json',
+  FROM read_json('raw/lastfm/loved_tracks/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(lovedtracks STRUCT(track JSON))'})
 ), s AS (
   SELECT unnest(if(json_type(t) = 'ARRAY', from_json(t, '["JSON"]'), [t])) AS s
@@ -1103,7 +1111,7 @@ WHERE s IS NOT NULL;
 CREATE OR REPLACE TABLE listenbrainz_listen AS
 WITH f AS (
   SELECT fetched_at, if(filename LIKE '%/listens/%', response->'payload'->'listens', response) AS l
-  FROM read_json('raw/listenbrainz/**/*.json',
+  FROM read_json('raw/listenbrainz/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'}, filename = true)
 ), s AS (
   SELECT fetched_at, unnest(from_json(l, '["JSON"]')) AS s FROM f
@@ -1253,7 +1261,7 @@ CREATE OR REPLACE TABLE github_event AS
 SELECT e->>'id' AS id, e->>'type' AS type, e->'repo'->>'name' AS repo, (e->>'public')::BOOLEAN AS public,
        (e->>'created_at')::TIMESTAMPTZ AS ts, e->'payload'->>'action' AS action, e->'payload' AS payload,
        coalesce((e->>'redacted')::BOOLEAN, false) AS redacted
-FROM read_json('raw/github/event/**/*.json',
+FROM read_json('raw/github/event/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}, filename = true),
      unnest(response) AS t(e)
 QUALIFY row_number() OVER (PARTITION BY e->>'id' ORDER BY filename DESC) = 1;
@@ -1261,7 +1269,7 @@ QUALIFY row_number() OVER (PARTITION BY e->>'id' ORDER BY filename DESC) = 1;
 -- Author dates carry the local offset, e.g. 2026-10-01T13:41:44.000+02:00; *_offset keeps it.
 -- Only files not read before, merged in by commit: a later file's copy replaces the earlier one. The dates are in
 -- the key for the commits without a sha.
--- incremental: raw/github/commit/**/*.json
+-- incremental: raw/github/commit/**/*.json*
 -- merge: sha, authored_at, committed_at
 CREATE OR REPLACE TABLE github_commit AS
 SELECT c->>'sha' AS sha, c->'repository'->>'full_name' AS repo, (c->'repository'->>'private')::BOOLEAN AS private,
@@ -1277,7 +1285,7 @@ QUALIFY row_number() OVER (
 
 CREATE OR REPLACE TABLE github_contribution_day AS
 SELECT d.date::DATE AS day, d.contributionCount AS contributions
-FROM read_json('raw/github/contributions/**/*.json', union_by_name = true),
+FROM read_json('raw/github/contributions/**/*.json*', union_by_name = true),
      unnest(response.data.user.contributionsCollection.contributionCalendar.weeks) AS w(wk),
      unnest(wk.contributionDays) AS u(d)
 QUALIFY row_number() OVER (PARTITION BY d.date ORDER BY fetched_at DESC) = 1;
@@ -1286,7 +1294,7 @@ QUALIFY row_number() OVER (PARTITION BY d.date ORDER BY fetched_at DESC) = 1;
 CREATE OR REPLACE TABLE github_review AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'contributionsCollection'->'pullRequestReviewContributions'->'nodes', '["JSON"]')) AS r
-  FROM read_json('raw/github/contributions/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/contributions/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT r->'pullRequestReview'->>'url' AS url, r->'pullRequest'->'repository'->>'nameWithOwner' AS repo,
        r->'pullRequestReview'->>'state' AS state, (r->>'occurredAt')::TIMESTAMPTZ AS ts,
@@ -1299,7 +1307,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(url, r->>'occurredAt') ORDER BY
 CREATE OR REPLACE TABLE github_issue_comment AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'issueComments'->'nodes', '["JSON"]')) AS c
-  FROM read_json('raw/github/issue_comment/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/issue_comment/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT (c->>'databaseId')::BIGINT AS id, c->'repository'->>'nameWithOwner' AS repo, (c->'repository'->>'isPrivate')::BOOLEAN AS private,
        json_type(c->'pullRequest') = 'OBJECT' AS on_pull_request, (c->'issue'->>'number')::INT AS number, c->'issue'->>'title' AS title,
@@ -1311,7 +1319,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(c->>'databaseId', c->>'createdA
 CREATE OR REPLACE TABLE github_issue AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'issues'->'nodes', '["JSON"]')) AS i
-  FROM read_json('raw/github/issue/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/issue/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT (i->>'databaseId')::BIGINT AS id, i->'repository'->>'nameWithOwner' AS repo, (i->'repository'->>'isPrivate')::BOOLEAN AS private,
        (i->>'number')::INT AS number, i->>'title' AS title, i->>'url' AS url, i->>'state' AS state, i->>'stateReason' AS state_reason,
@@ -1323,7 +1331,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(i->>'databaseId', i->>'createdA
 CREATE OR REPLACE TABLE github_pull_request AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'pullRequests'->'nodes', '["JSON"]')) AS p
-  FROM read_json('raw/github/pull_request/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/pull_request/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT (p->>'databaseId')::BIGINT AS id, p->'repository'->>'nameWithOwner' AS repo, (p->'repository'->>'isPrivate')::BOOLEAN AS private,
        (p->>'number')::INT AS number, p->>'title' AS title, p->>'url' AS url, p->>'state' AS state, (p->>'isDraft')::BOOLEAN AS draft,
@@ -1337,7 +1345,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(p->>'databaseId', p->>'createdA
 CREATE OR REPLACE TABLE github_discussion AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'repositoryDiscussions'->'nodes', '["JSON"]')) AS d
-  FROM read_json('raw/github/discussion/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/discussion/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT (d->>'databaseId')::BIGINT AS id, d->'repository'->>'nameWithOwner' AS repo, (d->'repository'->>'isPrivate')::BOOLEAN AS private,
        (d->>'number')::INT AS number, d->>'title' AS title, d->>'url' AS url, d->'category'->>'name' AS category,
@@ -1351,7 +1359,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(d->>'databaseId', d->>'createdA
 CREATE OR REPLACE TABLE github_discussion_comment AS
 WITH n AS (
   SELECT fetched_at, unnest(from_json(response->'data'->'user'->'repositoryDiscussionComments'->'nodes', '["JSON"]')) AS c
-  FROM read_json('raw/github/discussion_comment/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
+  FROM read_json('raw/github/discussion_comment/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'})
 )
 SELECT (c->>'databaseId')::BIGINT AS id, c->'discussion'->'repository'->>'nameWithOwner' AS repo,
        (c->'discussion'->'repository'->>'isPrivate')::BOOLEAN AS private, (c->'discussion'->>'number')::INT AS number,
@@ -1366,7 +1374,7 @@ CREATE OR REPLACE TABLE github_star AS
 SELECT s->'repo'->>'full_name' AS repo, (s->'repo'->>'private')::BOOLEAN AS private, s->'repo'->>'description' AS description,
        s->'repo'->>'language' AS language, (s->>'starred_at')::TIMESTAMPTZ AS starred_at,
        coalesce((s->>'redacted')::BOOLEAN, false) AS redacted
-FROM read_json('raw/github/star/**/*.json',
+FROM read_json('raw/github/star/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}, filename = true),
      unnest(response) AS t(s)
 QUALIFY row_number() OVER (PARTITION BY coalesce(s->'repo'->>'id', s->>'starred_at') ORDER BY filename DESC) = 1;
@@ -1374,7 +1382,7 @@ QUALIFY row_number() OVER (PARTITION BY coalesce(s->'repo'->>'id', s->>'starred_
 CREATE OR REPLACE TABLE github_gist AS
 SELECT g->>'id' AS id, g->>'description' AS description, (g->>'public')::BOOLEAN AS public, json_keys(g->'files') AS files,
        g->>'html_url' AS url, (g->>'created_at')::TIMESTAMPTZ AS created_at, (g->>'updated_at')::TIMESTAMPTZ AS updated_at
-FROM read_json('raw/github/gist/**/*.json',
+FROM read_json('raw/github/gist/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}, filename = true),
      unnest(response) AS t(g)
 QUALIFY row_number() OVER (PARTITION BY g->>'id' ORDER BY filename DESC) = 1;
@@ -1383,7 +1391,7 @@ QUALIFY row_number() OVER (PARTITION BY g->>'id' ORDER BY filename DESC) = 1;
 CREATE OR REPLACE TABLE github_follow AS
 WITH f AS (
   SELECT split_part(filename, '/', 3) AS direction, fetched_at, from_json(response, '["VARCHAR"]') AS logins
-  FROM read_json(['raw/github/followers/**/*.json', 'raw/github/following/**/*.json'],
+  FROM read_json(['raw/github/followers/**/*.json*', 'raw/github/following/**/*.json*'],
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON'}, filename = true)
 )
 SELECT direction, login, min(fetched_at) AS first_seen,
@@ -1406,13 +1414,13 @@ END;
 -- A calendar's newest whole file (`full`, or an old snapshot with `ics`) holds every event; later files hold the
 -- events that changed and the `uid|recurrence-id` keys of the ones that are gone. Each key keeps its newest version.
 -- Each file is read once into staging.calendar_item: a row for the file, one per event and one per removed key.
--- incremental: raw/calendar/**/*.json
+-- incremental: raw/calendar/**/*.json*
 CREATE OR REPLACE TABLE staging.calendar_item AS
 WITH f AS (
   SELECT split_part(filename, '/', 3) AS kind, filename, json_exists(content, '$.response.ics') AS ics,
          json_transform(content, '{"request": {"calendar": "VARCHAR", "redacted": "BOOLEAN"},
            "response": {"full": "BOOLEAN", "events": ["JSON"], "removed": ["VARCHAR"]}}') AS j
-  FROM read_text($files)
+  FROM read_raw($files)
 ), g AS (
   SELECT kind, filename, j.request.calendar AS calendar, j.request.redacted AS redacted,
          coalesce(j.response."full", ics) AS whole, j.response.events AS events, j.response.removed AS removed
@@ -1459,7 +1467,7 @@ CREATE OR REPLACE TABLE ah_receipt AS
 WITH r AS (
   SELECT request->>'id' AS id, request->'list_item' AS li, response.data.posReceiptDetails AS d,
          coalesce(request->'list_item'->>'dateTime', response.data.posReceiptDetails->'transaction'->>'dateTime') AS dt
-  FROM read_json('raw/albert_heijn/receipt/**/*.json',
+  FROM read_json('raw/albert_heijn/receipt/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data STRUCT(posReceiptDetails JSON))'},
                  filename = true)
   QUALIFY row_number() OVER (PARTITION BY id ORDER BY fetched_at DESC) = 1
@@ -1478,7 +1486,7 @@ FROM r, (SELECT if(json_type(d->'address') = 'OBJECT', d->'address', li->'storeA
 CREATE OR REPLACE TABLE ah_receipt_item AS
 WITH r AS (
   SELECT request->>'id' AS receipt_id, from_json(response.data.posReceiptDetails->'products', '["JSON"]') AS products
-  FROM read_json('raw/albert_heijn/receipt/**/*.json',
+  FROM read_json('raw/albert_heijn/receipt/**/*.json*',
                  columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(data STRUCT(posReceiptDetails JSON))'},
                  filename = true)
   QUALIFY row_number() OVER (PARTITION BY receipt_id ORDER BY fetched_at DESC) = 1
@@ -1498,7 +1506,7 @@ FROM r JOIN ah_receipt a ON a.id = r.receipt_id, unnest(r.products) AS t(p);
 -- A row is a whole push, up to megabytes of JSON. Merged into DuckLake's usual 512 MB files, every daily merge read
 -- and rewrote the whole table and took 980 MB for this table alone; with small files it only joins the day's pushes.
 -- option: target_file_size 16MB
--- incremental: raw/screen_time/push/**/*.json
+-- incremental: raw/screen_time/push/**/*.json*
 CREATE OR REPLACE TABLE staging.screen_time_push AS
 SELECT filename, sent_at, host, devices, mac_usage, focus, claude, media, browser, photos, photo_labels, podcasts, shell,
        obsidian, flights  -- in Parquet only: rows inlined in the catalog came back as malformed JSON
@@ -1506,7 +1514,7 @@ FROM read_json($files,
                columns = {sent_at: 'TIMESTAMPTZ', host: 'VARCHAR', devices: 'JSON[]', mac_usage: 'JSON[]', focus: 'JSON[]',
                           claude: 'JSON[]', media: 'JSON[]', browser: 'JSON[]', photos: 'JSON[]', photo_labels: 'JSON[]',
                           podcasts: 'JSON[]', shell: 'JSON[]', obsidian: 'JSON[]', flights: 'JSON[]'},
-               filename = true, maximum_object_size = 67108864);
+               filename = true, maximum_object_size = 33554432);
 
 -- Biome has no names for most synced devices, so they are named here from what each one ran. The returned Watch's
 -- activity ends on 2026-09-25 at 14:49 and the current one's starts at 15:22.
@@ -1737,25 +1745,23 @@ ORDER BY e->>'uuid', filename DESC;
 
 -- SMS, MMS and RCS messages from the Mac's Messages database (no iMessage), sent with the push since 2026-12-16.
 -- Each push holds only messages it has not sent before, but a failed push is sent again, so later files win per guid.
--- read_text and json_transform parse one push at a time and only the messages field.
--- incremental: raw/screen_time/push/**/*.json
+-- read_json with named columns streams each push and keeps only the messages field (read_raw holds whole pushes).
+-- incremental: raw/screen_time/push/**/*.json*
 -- merge: guid
 CREATE OR REPLACE TABLE message AS
 WITH m AS (
-  SELECT filename, json_transform(content, '{"host": "VARCHAR"}').host AS host,
-         unnest(json_transform(content, '{"messages": [{"rowid": "BIGINT", "guid": "VARCHAR", "service": "VARCHAR",
-           "account": "VARCHAR", "is_from_me": "BIGINT", "handle": "VARCHAR", "handle_service": "VARCHAR",
-           "handle_country": "VARCHAR", "destination_caller_id": "VARCHAR", "subject": "VARCHAR", "text": "VARCHAR",
-           "is_read": "BIGINT", "is_sent": "BIGINT", "is_delivered": "BIGINT", "is_audio_message": "BIGINT",
-           "item_type": "BIGINT", "associated_message_type": "BIGINT", "associated_message_guid": "VARCHAR",
-           "associated_message_emoji": "VARCHAR", "thread_originator_guid": "VARCHAR", "reply_to_guid": "VARCHAR",
-           "balloon_bundle_id": "VARCHAR", "expressive_send_style_id": "VARCHAR", "group_title": "VARCHAR",
-           "group_action_type": "BIGINT", "error": "BIGINT", "chat": "VARCHAR", "chat_guid": "VARCHAR",
-           "chat_name": "VARCHAR", "chat_service": "VARCHAR", "chat_style": "BIGINT", "date": "DOUBLE",
-           "date_read": "DOUBLE", "date_delivered": "DOUBLE", "date_edited": "DOUBLE", "date_retracted": "DOUBLE",
-           "participants": ["VARCHAR"],
-           "attachments": [{"name": "VARCHAR", "mime_type": "VARCHAR", "bytes": "BIGINT", "path": "VARCHAR"}]}]}').messages) AS m
-  FROM read_text($files)
+  SELECT filename, host, unnest(messages) AS m
+  FROM read_json($files, filename = true, maximum_object_size = 33554432,
+                 columns = {host: 'VARCHAR', messages: 'STRUCT(rowid BIGINT, guid VARCHAR, service VARCHAR,
+                   account VARCHAR, is_from_me BIGINT, handle VARCHAR, handle_service VARCHAR, handle_country VARCHAR,
+                   destination_caller_id VARCHAR, subject VARCHAR, "text" VARCHAR, is_read BIGINT, is_sent BIGINT,
+                   is_delivered BIGINT, is_audio_message BIGINT, item_type BIGINT, associated_message_type BIGINT,
+                   associated_message_guid VARCHAR, associated_message_emoji VARCHAR, thread_originator_guid VARCHAR,
+                   reply_to_guid VARCHAR, balloon_bundle_id VARCHAR, expressive_send_style_id VARCHAR,
+                   group_title VARCHAR, group_action_type BIGINT, error BIGINT, chat VARCHAR, chat_guid VARCHAR,
+                   chat_name VARCHAR, chat_service VARCHAR, chat_style BIGINT, "date" DOUBLE, date_read DOUBLE,
+                   date_delivered DOUBLE, date_edited DOUBLE, date_retracted DOUBLE, participants VARCHAR[],
+                   attachments STRUCT(name VARCHAR, mime_type VARCHAR, bytes BIGINT, path VARCHAR)[])[]'})
 )
 SELECT m.guid, to_timestamp(978307200 + m.date) AS ts, host, m.service, m.is_from_me = 1 AS is_from_me,
        m.handle, m.chat, nullif(m.chat_name, '') AS chat_name, m.chat_style = 43 AS is_group, m.participants,
@@ -1803,7 +1809,7 @@ ORDER BY n->>'path', n->>'modified', n->>'bytes', n->>'deleted', sent_at;
 CREATE OR REPLACE TABLE youtube_video AS
 WITH v AS (
   SELECT fetched_at::TIMESTAMPTZ AS fetched_at, unnest(from_json(response->'items', '["JSON"]')) AS i
-  FROM read_json('raw/youtube/video/**/*.json', columns = {fetched_at: 'VARCHAR', response: 'JSON'})
+  FROM read_json('raw/youtube/video/**/*.json*', columns = {fetched_at: 'VARCHAR', response: 'JSON'})
 ), d AS (
   SELECT *, regexp_extract(i->>'$.contentDetails.duration', '^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$',
                            ['d', 'h', 'm', 's']) AS p
@@ -1842,12 +1848,12 @@ WHERE w.video_id IS NOT NULL;
 -- Measured station weather, validated, about two days behind. Values come in tenths (0.1 °C, 0.1 m/s, 0.1 mm,
 -- 0.1 h, 0.1 hPa); -1 for rain or sunshine means less than 0.05. The newest copy of each hour or day wins.
 -- Typed columns rather than JSON: generic JSON for a few hundred thousand hours runs the build out of memory.
--- read_text and json_transform rather than read_json, which holds a read buffer per file, and the newest copy as the
+-- read_raw and json_transform rather than read_json, which holds a read buffer per file, and the newest copy as the
 -- first row of each hour in one sort, like apple_sample: DISTINCT ON kept every column's rows for every hour in
 -- memory and ran out of 512 MB.
 -- Only files not read before, merged in by station and hour. The daily job's files are named by the day they start
 -- at, ten days back, so a later file is a later fetch and its copy of an hour replaces the earlier one.
--- incremental: raw/knmi/hourly/**/*.json
+-- incremental: raw/knmi/hourly/**/*.json*
 -- merge: station, ts
 CREATE OR REPLACE TABLE knmi_hourly AS
 -- The alias is k: names ignore case, so r would clash with the field R.
@@ -1856,7 +1862,7 @@ WITH hours AS (
            "DD": "INT", "FH": "INT", "FF": "INT", "FX": "INT", "T": "INT", "T10N": "INT", "TD": "INT", "SQ": "INT",
            "Q": "INT", "DR": "INT", "RH": "INT", "P": "INT", "VV": "INT", "N": "INT", "U": "INT", "WW": "INT",
            "IX": "INT", "M": "INT", "R": "INT", "S": "INT", "O": "INT", "Y": "INT"}]}').response) AS k, filename
-  FROM read_text($files)
+  FROM read_raw($files)
 ), v AS (
   SELECT k.station_code AS station,
          CASE k.station_code WHEN 240 THEN 'Schiphol' WHEN 225 THEN 'IJmuiden' WHEN 257 THEN 'Wijk aan Zee' END AS name,
@@ -1876,7 +1882,7 @@ SELECT * EXCLUDE (filename)
 FROM v
 QUALIFY (station, ts) IS DISTINCT FROM lag((station, ts)) OVER (ORDER BY station, ts, filename DESC);
 
--- incremental: raw/knmi/daily/**/*.json
+-- incremental: raw/knmi/daily/**/*.json*
 -- merge: station, day
 CREATE OR REPLACE TABLE knmi_daily AS
 WITH r AS (
@@ -1900,17 +1906,17 @@ ORDER BY station, day, filename DESC;
 -- KNMI EDR: 10-minute station data and daily grids at home, CoverageJSON with values aligned to the time axis.
 -- Typed rather than JSON, so a year of 10-minute values fits the build's memory.
 -- partition: year(ts), month(ts)
--- read_text and json_transform rather than read_json, whose 128 MB read buffers ran out of memory from 2026-12-03,
+-- read_raw and json_transform rather than read_json, whose 128 MB read buffers ran out of memory from 2026-12-03,
 -- and the newest file's value by aggregate rather than DISTINCT ON over a sort of every row, so it can spill.
 -- Only files not read before, merged in by station, time and parameter: a later file's value replaces the earlier one.
--- incremental: raw/knmi_edr/ten_minute/**/*.json
+-- incremental: raw/knmi_edr/ten_minute/**/*.json*
 -- merge: station, ts, parameter
 CREATE OR REPLACE TABLE knmi_10min AS
 WITH c AS (
-  SELECT regexp_extract(filename, '-(0-20000-0-\d+)\.json$', 1) AS station_id, filename,
+  SELECT regexp_extract(filename, '-(0-20000-0-\d+)\.json(\.zst|\.gz)?$', 1) AS station_id, filename,
          unnest(json_transform(content, '{"response": {"coverages": [{"domain": {"axes": {"t": {"values": ["TIMESTAMPTZ"]}}},
            "ranges": "MAP(VARCHAR, STRUCT(\"values\" DOUBLE[]))"}]}}').response.coverages) AS c
-  FROM read_text($files)
+  FROM read_raw($files)
 ), p AS (
   SELECT station_id, filename, c.domain.axes.t."values" AS times, unnest(map_entries(c.ranges)) AS r FROM c
 ), v AS (
@@ -1930,14 +1936,14 @@ SELECT DISTINCT ON (p.key)
        coalesce(p.value->>'$.unit.symbol.value', p.value->>'$.unit.label.en') AS unit,
        coalesce(p.value->>'$.description.en', p.value->>'description') AS description
 FROM (SELECT unnest(map_entries(response.parameters::MAP(VARCHAR, JSON))) AS p, filename
-      FROM read_json('raw/knmi_edr/ten_minute/**/*.json', columns = {response: 'STRUCT(parameters JSON)'}, filename = true,
+      FROM read_json('raw/knmi_edr/ten_minute/**/*.json*', columns = {response: 'STRUCT(parameters JSON)'}, filename = true,
                      maximum_object_size = 67108864))
 ORDER BY p.key, filename DESC;
 
 CREATE OR REPLACE TABLE knmi_grid_home AS
 WITH c AS (
-  SELECT regexp_extract(filename, '-([A-Za-z0-9]+)\.json$', 1) AS grid, response AS c, filename
-  FROM read_json('raw/knmi_edr/grid/**/*.json', columns = {response: 'JSON'}, filename = true,
+  SELECT regexp_extract(filename, '-([A-Za-z0-9]+)\.json(\.zst|\.gz)?$', 1) AS grid, response AS c, filename
+  FROM read_json('raw/knmi_edr/grid/**/*.json*', columns = {response: 'JSON'}, filename = true,
                  maximum_object_size = 67108864)
 ), p AS (
   SELECT grid, filename, c, unnest(json_keys(c->'ranges')) AS parameter FROM c
@@ -1952,7 +1958,7 @@ ORDER BY grid, day, parameter, filename DESC;
 
 -- KNMI radar: per 5-minute step, the WMS reply at home, the value under data.<reference time>.<time>.
 -- Only files not read before, merged in by time: a later file's value for a step replaces the earlier one.
--- incremental: raw/knmi_radar/precipitation/**/*.json
+-- incremental: raw/knmi_radar/precipitation/**/*.json*
 -- merge: ts
 CREATE OR REPLACE TABLE knmi_rain_radar AS
 WITH s AS (
@@ -1969,7 +1975,7 @@ SELECT DISTINCT ON (ts)
 FROM d
 WHERE k IS NOT NULL;
 
--- incremental: raw/knmi_radar/precipitation/**/*.json
+-- incremental: raw/knmi_radar/precipitation/**/*.json*
 -- merge: run_at, ts
 CREATE OR REPLACE TABLE knmi_rain_forecast AS
 WITH s AS (
@@ -2025,7 +2031,7 @@ ORDER BY "#EventID", filename DESC;
 -- zwemwater.nl swimming spot list, stored when changed.
 -- Read as typed structs: unpacking each reply as generic JSON ran out of the build's 1 GB.
 -- Only files not read before, merged in by station, depth and time.
--- incremental: raw/water/temperature/**/*.json
+-- incremental: raw/water/temperature/**/*.json*
 -- merge: station, depth_cm, ts
 CREATE OR REPLACE TABLE water_temperature AS
 WITH w AS (
@@ -2051,7 +2057,7 @@ WHERE m.Meetwaarde.Waarde_Numeriek IS NOT NULL AND m.Meetwaarde.Waarde_Numeriek 
 CREATE OR REPLACE TABLE swimming_spot AS
 WITH f AS (
   SELECT fetched_at, unnest(response) AS s, filename
-  FROM read_json('raw/water/swimming_spots/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
+  FROM read_json('raw/water/swimming_spots/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
                  filename = true, maximum_object_size = 67108864)
 )
 SELECT s->>'spotid' AS spot_id, s->>'name' AS name, s->>'status' AS status, (s->>'$.coordinates[0]')::DOUBLE AS lat,
@@ -2062,7 +2068,7 @@ QUALIFY filename = max(filename) OVER ();
 CREATE OR REPLACE TABLE swimming_spot_status AS
 SELECT DISTINCT ON (s->>'spotid', fetched_at) fetched_at AS checked_at, s->>'spotid' AS spot_id, s->>'name' AS name,
        s->>'status' AS status
-FROM read_json('raw/water/swimming_spots/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
+FROM read_json('raw/water/swimming_spots/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
                maximum_object_size = 67108864),
      unnest(response) AS t(s);
 
@@ -2070,7 +2076,7 @@ FROM read_json('raw/water/swimming_spots/**/*.json', columns = {fetched_at: 'TIM
 -- RIVM modelled noise at a location, looked up by hand (raw/noise_map/<location>/...), newest lookup per location.
 CREATE OR REPLACE TABLE noise_map AS
 SELECT location, lat, lon, l.source, l.metric, l.year, l.db, l.layer, fetched_at::TIMESTAMPTZ AS fetched_at
-FROM read_json('raw/noise_map/**/*.json', columns = {fetched_at: 'VARCHAR', location: 'VARCHAR', lat: 'DOUBLE',
+FROM read_json('raw/noise_map/**/*.json*', columns = {fetched_at: 'VARCHAR', location: 'VARCHAR', lat: 'DOUBLE',
                lon: 'DOUBLE', levels: 'STRUCT(layer VARCHAR, source VARCHAR, metric VARCHAR, "year" INT, db INT)[]'},
                filename = true),
      unnest(levels) AS t(l)
@@ -2154,7 +2160,7 @@ SELECT sampled_at::TIMESTAMPTZ AS sampled_at, lab, external_reference AS report,
        r->>'flag' AS flag, (r->>'ref_low')::DOUBLE AS ref_low, (r->>'ref_high')::DOUBLE AS ref_high,
        r->>'ref_text' AS ref_text
 -- Read times as text: auto-detection would drop their offset.
-FROM read_json('raw/blood_test/report/**/*.json',
+FROM read_json('raw/blood_test/report/**/*.json*',
                columns = {lab: 'VARCHAR', external_reference: 'VARCHAR', sampled_at: 'VARCHAR', results: 'JSON[]'}),
      unnest(results) AS t(r);
 
@@ -2164,7 +2170,7 @@ CREATE OR REPLACE TABLE twitch_channel AS
 SELECT DISTINCT ON (u->>'login')
        u->>'id' AS channel_id, u->>'login' AS login, u->>'display_name' AS name, u->>'broadcaster_type' AS broadcaster_type,
        u->>'description' AS description, (u->>'created_at')::TIMESTAMPTZ AS created_at
-FROM read_json('raw/twitch/user/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'STRUCT(data JSON[])'}),
+FROM read_json('raw/twitch/user/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'STRUCT(data JSON[])'}),
      unnest(response.data) AS t(u)
 ORDER BY u->>'login', fetched_at DESC;
 
@@ -2176,7 +2182,7 @@ SELECT DISTINCT ON (v->>'id')
          + coalesce(nullif(regexp_extract(v->>'duration', '(\d+)m', 1), '')::INT, 0) * 60
          + coalesce(nullif(regexp_extract(v->>'duration', '(\d+)s', 1), '')::INT, 0) AS duration_s,
        (v->>'view_count')::BIGINT AS views, v->>'language' AS language, v->>'stream_id' AS stream_id
-FROM read_json('raw/twitch/video/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'STRUCT(data JSON[])'}),
+FROM read_json('raw/twitch/video/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'STRUCT(data JSON[])'}),
      unnest(response.data) AS t(v)
 ORDER BY v->>'id', fetched_at DESC;
 
@@ -2198,14 +2204,14 @@ WHERE v.video_id IS NOT NULL OR c.login IS NOT NULL;
 
 CREATE OR REPLACE TABLE twitch_follow AS
 SELECT f->>'broadcaster_login' AS channel, f->>'broadcaster_name' AS name, (f->>'followed_at')::TIMESTAMPTZ AS followed_at
-FROM read_json('raw/twitch/follows/**/*.json', columns = {response: 'STRUCT(data JSON[])'}, filename = true),
+FROM read_json('raw/twitch/follows/**/*.json*', columns = {response: 'STRUCT(data JSON[])'}, filename = true),
      unnest(response.data) AS t(f)
 QUALIFY filename = max(filename) OVER ();
 
 CREATE OR REPLACE TABLE twitch_subscription AS
 SELECT s->>'broadcaster_login' AS channel, s->>'tier' AS tier, (s->>'is_gift')::BOOLEAN AS is_gift,
        s->>'gifter_login' AS gifter
-FROM read_json('raw/twitch/subscriptions/**/*.json', columns = {response: 'STRUCT(data JSON[])'}, filename = true),
+FROM read_json('raw/twitch/subscriptions/**/*.json*', columns = {response: 'STRUCT(data JSON[])'}, filename = true),
      unnest(response.data) AS t(s)
 QUALIFY filename = max(filename) OVER ();
 
@@ -2219,18 +2225,18 @@ SELECT b->>'asin' AS asin, b->>'title' AS title, b->>'subtitle' AS subtitle,
        (b->>'runtime_length_min')::INT AS minutes, (b->>'percent_complete')::DOUBLE AS percent_complete,
        (b->>'is_finished')::BOOLEAN AS finished, (b->>'purchase_date')::TIMESTAMPTZ AS purchased_at,
        (b->>'release_date')::DATE AS released, b->>'language' AS language, b AS raw
-FROM read_json('raw/audible/library/**/*.json', columns = {response: 'STRUCT(items JSON[])'}, filename = true),
+FROM read_json('raw/audible/library/**/*.json*', columns = {response: 'STRUCT(items JSON[])'}, filename = true),
      unnest(response.items) AS t(b)
 QUALIFY filename = max(filename) OVER ();
 
 CREATE OR REPLACE TABLE audible_listening AS
 WITH s AS (
   SELECT 'day' AS period, unnest(response.aggregated_daily_listening_stats) AS x, filename
-  FROM read_json('raw/audible/stats/**/*.json', filename = true,
+  FROM read_json('raw/audible/stats/**/*.json*', filename = true,
                  columns = {response: 'STRUCT(aggregated_daily_listening_stats JSON[], aggregated_monthly_listening_stats JSON[])'})
   UNION ALL
   SELECT 'month', unnest(response.aggregated_monthly_listening_stats), filename
-  FROM read_json('raw/audible/stats/**/*.json', filename = true,
+  FROM read_json('raw/audible/stats/**/*.json*', filename = true,
                  columns = {response: 'STRUCT(aggregated_daily_listening_stats JSON[], aggregated_monthly_listening_stats JSON[])'})
 )
 SELECT DISTINCT ON (period, x->>'interval_identifier')
@@ -2241,7 +2247,7 @@ ORDER BY period, x->>'interval_identifier', filename DESC;
 CREATE OR REPLACE TABLE audible_position AS
 SELECT p->>'asin' AS asin, (p->>'$.last_position_heard.position_ms')::BIGINT / 60000.0 AS position_min,
        (p->>'$.last_position_heard.last_updated')::TIMESTAMP AS updated_at
-FROM read_json('raw/audible/positions/**/*.json', columns = {response: 'STRUCT(asin_last_position_heard_annots JSON[])'},
+FROM read_json('raw/audible/positions/**/*.json*', columns = {response: 'STRUCT(asin_last_position_heard_annots JSON[])'},
                filename = true),
      unnest(response.asin_last_position_heard_annots) AS t(p)
 QUALIFY filename = max(filename) OVER ();
@@ -2263,7 +2269,7 @@ FROM i;
 
 CREATE OR REPLACE TABLE kindle_annotation AS
 WITH f AS (
-  SELECT j FROM read_json('raw/kindle/sidecars/**/*.json', format = 'unstructured', records = false, filename = true,
+  SELECT j FROM read_json('raw/kindle/sidecars/**/*.json*', format = 'unstructured', records = false, filename = true,
                           maximum_object_size = 67108864) AS t(j)
   QUALIFY filename = max(filename) OVER ()
 ), b AS (SELECT unnest(map_entries(j::MAP(VARCHAR, JSON))) AS e FROM f),
@@ -2275,7 +2281,7 @@ FROM a LEFT JOIN kindle_book AS k ON k.asin = a.asin;
 
 CREATE OR REPLACE TABLE kindle_read_state AS
 WITH f AS (
-  SELECT datasets FROM read_json('raw/kindle/whispersync/**/*.json', columns = {datasets: 'JSON[]'}, filename = true,
+  SELECT datasets FROM read_json('raw/kindle/whispersync/**/*.json*', columns = {datasets: 'JSON[]'}, filename = true,
                                  maximum_object_size = 67108864)
   QUALIFY filename = max(filename) OVER ()
 ), r AS (
@@ -2289,7 +2295,7 @@ FROM r LEFT JOIN kindle_book AS k ON k.asin = regexp_extract(e.key, 'amzn://([^/
 
 CREATE OR REPLACE TABLE kindle_lookup AS
 WITH f AS (
-  SELECT datasets FROM read_json('raw/kindle/whispersync/**/*.json', columns = {datasets: 'JSON[]'}, filename = true,
+  SELECT datasets FROM read_json('raw/kindle/whispersync/**/*.json*', columns = {datasets: 'JSON[]'}, filename = true,
                                  maximum_object_size = 67108864)
   QUALIFY filename = max(filename) OVER ()
 ), r0 AS (
@@ -2318,7 +2324,7 @@ SELECT DISTINCT ON (account, header, time, title)
        subtitles->>'$[0].name' AS subtitle, subtitles->>'$[0].url' AS subtitle_url,
        list_transform(from_json(details, '[{"name": "VARCHAR"}]'), lambda d: d.name) AS details, description,
        locationInfos AS locations, products, activityControls AS activity_controls
-FROM read_json('raw/google/*/**/*-my-activity-*-myactivity*.json', format = 'array', filename = true,
+FROM read_json('raw/google/*/**/*-my-activity-*-myactivity*.json*', format = 'array', filename = true,
                columns = {header: 'VARCHAR', title: 'VARCHAR', titleUrl: 'VARCHAR', subtitles: 'JSON',
                           description: 'VARCHAR', details: 'JSON', locationInfos: 'JSON', time: 'VARCHAR',
                           products: 'VARCHAR[]', activityControls: 'VARCHAR[]'});
@@ -2374,10 +2380,10 @@ QUALIFY filename = max(filename) OVER (PARTITION BY account, playlist);
 CREATE OR REPLACE TABLE maps_place AS
 WITH f AS (
   SELECT 'saved' AS list, unnest(features) AS p, filename
-  FROM read_json('raw/google/*/**/*-maps-your-places-saved-places.json', columns = {features: 'JSON[]'}, filename = true)
+  FROM read_json('raw/google/*/**/*-maps-your-places-saved-places.json*', columns = {features: 'JSON[]'}, filename = true)
   UNION ALL
   SELECT 'labeled', unnest(features), filename
-  FROM read_json('raw/google/*/**/*-maps-my-labeled-places-labeled-places.json', columns = {features: 'JSON[]'},
+  FROM read_json('raw/google/*/**/*-maps-my-labeled-places-labeled-places.json*', columns = {features: 'JSON[]'},
                  filename = true)
 )
 SELECT regexp_extract(filename, 'raw/google/([^/]+)/', 1) AS account, list,
@@ -2393,7 +2399,7 @@ QUALIFY filename = max(filename) OVER (PARTITION BY account, list);
 CREATE OR REPLACE TABLE gmail_message AS
 WITH m AS (
   SELECT regexp_extract(filename, 'raw/gmail/([^/]+)/', 1) AS account, fetched_at, unnest(response) AS msg
-  FROM read_json('raw/gmail/*/message/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
+  FROM read_json('raw/gmail/*/message/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON[]'},
                  filename = true)
 ), h AS (
   SELECT account, fetched_at, msg,
@@ -2436,7 +2442,7 @@ GROUP BY session_id;
 CREATE OR REPLACE TABLE seasonal_produce AS
 WITH c AS (
   SELECT unnest(map_entries(months)) AS e
-  FROM read_json('raw/seasonal_produce/calendar/**/*.json',
+  FROM read_json('raw/seasonal_produce/calendar/**/*.json*',
                  columns = {months: 'MAP(VARCHAR, STRUCT(vegetables VARCHAR[], fruit VARCHAR[]))'})
 ), m AS (
   SELECT list_position(['januari', 'februari', 'maart', 'april', 'mei', 'juni', 'juli', 'augustus', 'september',
@@ -2500,7 +2506,7 @@ SELECT (i->>'id')::BIGINT AS id, (i->>'administration_id')::BIGINT AS administra
        try_cast(i->>'total_price_incl_tax' AS DECIMAL(14,2)) AS total_incl_tax,
        try_cast(i->>'total_paid' AS DECIMAL(14,2)) AS total_paid, try_cast(i->>'total_unpaid' AS DECIMAL(14,2)) AS total_unpaid,
        i->'details' AS details, try_cast(i->>'version' AS BIGINT) AS version, try_cast(i->>'updated_at' AS TIMESTAMPTZ) AS updated_at
-FROM read_json('raw/moneybird/sales_invoice/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
+FROM read_json('raw/moneybird/sales_invoice/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
      unnest(response) AS t(i)
 QUALIFY row_number() OVER (PARTITION BY i->>'id' ORDER BY fetched_at DESC) = 1;
 
@@ -2515,7 +2521,7 @@ SELECT CASE WHEN filename LIKE '%/receipt/%' THEN 'receipt' ELSE 'purchase_invoi
        try_cast(i->>'total_price_excl_tax' AS DECIMAL(14,2)) AS total_excl_tax,
        try_cast(i->>'total_price_incl_tax' AS DECIMAL(14,2)) AS total_incl_tax,
        i->'details' AS details, try_cast(i->>'version' AS BIGINT) AS version, try_cast(i->>'updated_at' AS TIMESTAMPTZ) AS updated_at
-FROM read_json(['raw/moneybird/purchase_invoice/**/*.json', 'raw/moneybird/receipt/**/*.json'],
+FROM read_json(['raw/moneybird/purchase_invoice/**/*.json*', 'raw/moneybird/receipt/**/*.json*'],
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}, filename = true),
      unnest(response) AS t(i)
 QUALIFY row_number() OVER (PARTITION BY kind, i->>'id' ORDER BY fetched_at DESC) = 1;
@@ -2527,7 +2533,7 @@ SELECT (m->>'id')::BIGINT AS id, (m->>'administration_id')::BIGINT AS administra
        m->>'state' AS state, m->>'settlement_state' AS settlement_state, try_cast(m->>'amount_open' AS DECIMAL(14,2)) AS amount_open,
        try_cast(m->>'financial_account_id' AS BIGINT) AS financial_account_id, m->'payments' AS payments,
        m->'ledger_account_bookings' AS ledger_account_bookings, try_cast(m->>'version' AS BIGINT) AS version
-FROM read_json('raw/moneybird/financial_mutation/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
+FROM read_json('raw/moneybird/financial_mutation/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
      unnest(response) AS t(m)
 QUALIFY row_number() OVER (PARTITION BY m->>'id' ORDER BY fetched_at DESC) = 1;
 
@@ -2542,7 +2548,7 @@ SELECT (e->>'id')::BIGINT AS id, (e->>'administration_id')::BIGINT AS administra
                 nullif(trim(concat_ws(' ', e->'contact'->>'firstname', e->'contact'->>'lastname')), '')) AS contact,
        try_cast(e->>'project_id' AS BIGINT) AS project_id, e->'project'->>'name' AS project,
        try_cast(e->>'sales_invoice_id' AS BIGINT) AS sales_invoice_id, try_cast(e->>'updated_at' AS TIMESTAMPTZ) AS updated_at
-FROM read_json('raw/moneybird/time_entry/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
+FROM read_json('raw/moneybird/time_entry/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
      unnest(response) AS t(e)
 QUALIFY row_number() OVER (PARTITION BY e->>'id' ORDER BY fetched_at DESC) = 1;
 
@@ -2551,7 +2557,7 @@ SELECT (c->>'id')::BIGINT AS id, (c->>'administration_id')::BIGINT AS administra
        nullif(c->>'company_name', '') AS company_name, nullif(c->>'firstname', '') AS firstname, nullif(c->>'lastname', '') AS lastname,
        c->>'city' AS city, c->>'country' AS country, c->>'email' AS email, try_cast(c->>'archived' AS BOOLEAN) AS archived,
        try_cast(c->>'version' AS BIGINT) AS version, try_cast(c->>'updated_at' AS TIMESTAMPTZ) AS updated_at
-FROM read_json('raw/moneybird/contact/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
+FROM read_json('raw/moneybird/contact/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'JSON[]'}),
      unnest(response) AS t(c)
 QUALIFY row_number() OVER (PARTITION BY c->>'id' ORDER BY fetched_at DESC) = 1;
 
@@ -2785,7 +2791,7 @@ ORDER BY span.day;
 -- Offers --------------------------------------------------------------------------
 -- Each file holds the offers a store listed that the collector had not seen before, so an offer is stored once.
 -- Only files not read before; an offer already in the table keeps its first copy.
--- incremental: raw/offers/prijsprofeet/**/*.json raw/offers/folderz/**/*.json
+-- incremental: raw/offers/prijsprofeet/**/*.json* raw/offers/folderz/**/*.json*
 -- first: source, id
 CREATE OR REPLACE TABLE offer AS
 WITH r AS (
@@ -2858,7 +2864,7 @@ CREATE OR REPLACE TABLE tax_figure AS
 SELECT year::INT AS year, kind, dated::DATE AS dated, document, f->>'section' AS section, f->>'item' AS item,
        (f->>'amount')::DECIMAL(14,2) AS amount, f->>'note' AS note
 FROM (
-  SELECT * FROM read_json('raw/documents/file/**/*-tax-figures*.json', filename = true,
+  SELECT * FROM read_json('raw/documents/file/**/*-tax-figures*.json*', filename = true,
                           columns = {year: 'INT', kind: 'VARCHAR', dated: 'VARCHAR', document: 'VARCHAR', figures: 'JSON[]'})
   QUALIFY filename = max(filename) OVER (PARTITION BY document)
 ), unnest(figures) AS t(f);
@@ -2870,7 +2876,7 @@ SELECT DISTINCT ON (a->>'uid')
        a->>'uid' AS account_uid, a->'account_id'->>'iban' AS iban, a->>'name' AS name, a->>'product' AS product,
        a->>'currency' AS currency, a->>'cash_account_type' AS cash_account_type,
        (response->'access'->>'valid_until')::TIMESTAMPTZ AS consent_until, fetched_at AS linked_at
-FROM read_json('raw/ing/session/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON'}),
+FROM read_json('raw/ing/session/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', response: 'JSON'}),
      unnest(CAST(response->'accounts' AS JSON[])) AS t(a)
 ORDER BY a->>'uid', fetched_at DESC;
 
@@ -2878,7 +2884,7 @@ CREATE OR REPLACE TABLE ing_balance AS
 SELECT regexp_extract(request->>'path', '/accounts/([^/]+)/', 1) AS account_uid, fetched_at,
        b->>'balance_type' AS balance_type, (b->'balance_amount'->>'amount')::DECIMAL(14,2) AS amount,
        b->'balance_amount'->>'currency' AS currency, (b->>'reference_date')::DATE AS reference_date
-FROM read_json('raw/ing/balances/**/*.json', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(balances JSON[])'}),
+FROM read_json('raw/ing/balances/**/*.json*', columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(balances JSON[])'}),
      unnest(response.balances) AS t(b);
 
 CREATE OR REPLACE TABLE ing_transaction AS
@@ -2892,7 +2898,7 @@ SELECT regexp_extract(request->>'path', '/accounts/([^/]+)/', 1) AS account_uid,
        CASE WHEN t->>'credit_debit_indicator' = 'DBIT' THEN t->'creditor_account'->>'iban' ELSE t->'debtor_account'->>'iban' END AS counterparty_iban,
        array_to_string(CAST(t->'remittance_information' AS VARCHAR[]), ' ') AS description,
        t->>'status' AS status, t AS raw
-FROM read_json('raw/ing/transactions/**/*.json',
+FROM read_json('raw/ing/transactions/**/*.json*',
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT(transactions JSON[])'},
                filename = true),
      unnest(response.transactions) AS u(t)
@@ -2910,7 +2916,7 @@ SELECT DISTINCT ON (p->>'part')
        p->>'part' AS part, lender, p->>'type' AS type, as_of::DATE AS as_of, (p->>'balance')::DECIMAL(14,2) AS balance,
        (p->>'rate')::DOUBLE AS rate, (p->>'fixed_until')::DATE AS fixed_until, (p->>'ends')::DATE AS ends,
        payee, document, p->>'note' AS note
-FROM read_json('raw/documents/file/**/*-mortgage-terms*.json', filename = true,
+FROM read_json('raw/documents/file/**/*-mortgage-terms*.json*', filename = true,
                columns = {lender: 'VARCHAR', as_of: 'VARCHAR', document: 'VARCHAR', payee: 'VARCHAR', parts: 'JSON[]'}),
      unnest(parts) AS t(p)
 ORDER BY p->>'part', as_of::DATE DESC, filename DESC;
@@ -2974,7 +2980,7 @@ ORDER BY e.month;
 -- exist. Stopped machines' root filesystems ($0.15 per GB per 30 days of image) are left out: cents a month.
 -- Each file is read once into three staging tables: the minutes each machine was up, and the machines and volumes
 -- it lists.
--- incremental: raw/fly/usage/**/*.json
+-- incremental: raw/fly/usage/**/*.json*
 CREATE OR REPLACE TABLE staging.fly_up_minute AS
 WITH series AS (
   SELECT unnest(from_json(up -> '$.data.result',
@@ -2987,7 +2993,7 @@ SELECT s.metric.app AS app, s.metric.instance AS machine_id,
 FROM series, unnest(s."values") AS u(v)
 GROUP BY ALL;
 
--- incremental: raw/fly/usage/**/*.json
+-- incremental: raw/fly/usage/**/*.json*
 CREATE OR REPLACE TABLE staging.fly_machine_config AS
 WITH f AS (
   SELECT fetched_at::TIMESTAMPTZ AS fetched_at, apps
@@ -3020,7 +3026,7 @@ FROM hour h
 -- The size the machine had at the first run after the hour, or its last known size.
 ASOF LEFT JOIN staging.fly_machine_config c ON h.machine_id = c.machine_id AND h.hour + INTERVAL 1 HOUR <= c.fetched_at;
 
--- incremental: raw/fly/usage/**/*.json
+-- incremental: raw/fly/usage/**/*.json*
 CREATE OR REPLACE TABLE staging.fly_volume AS
 WITH f AS (
   SELECT fetched_at::TIMESTAMPTZ AS fetched_at, apps

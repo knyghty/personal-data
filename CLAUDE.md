@@ -7,14 +7,14 @@ serves them over MCP. README.md describes the rest.
 ## Memory: a table must not cost more as its source grows
 
 The build runs in 512 MB (`DUCKDB_BUILD_MEMORY_LIMIT`, one thread) and has to keep fitting for years. A statement that
-reads a whole directory (`read_json('raw/x/y/**/*.json')`) parses every file ever stored on every build, so its memory
+reads a whole directory (`read_json('raw/x/y/**/*.json*')`) parses every file ever stored on every build, so its memory
 and time grow with each file the collector adds until the table fails. CI (`duckdb/check_tables.py`) therefore fails
 for any table that reads a whole source unless it is listed in `duckdb/whole_tables.txt`.
 
 When you add a source or a table:
 
 1. Make the table incremental unless the source is tiny for good (a hand-dropped export, a list of a few rows): put
-   `-- incremental: raw/<source>/<kind>/**/*.json` above the `CREATE OR REPLACE TABLE` and read `$files` in place of
+   `-- incremental: raw/<source>/<kind>/**/*.json*` above the `CREATE OR REPLACE TABLE` and read `$files` in place of
    the glob. build.py then reads only files it has not read, in 64 MB batches, and appends the rows.
 2. Say what a row does when its key is already there, with one more marker line:
    - `-- merge: <key columns>`: the later file's row replaces it (re-fetched windows, corrections).
@@ -31,7 +31,7 @@ When you add a source or a table:
    `staging.weather_hour_file` and `staging.calendar_item`.
 4. "A later file wins" is only true if file names sort in fetch order. The collector names files by fetch time
    unless a source says otherwise; a source named by data period (a backfill) needs a staging table or a check.
-5. Name the fields: `read_json($files, columns = {...})`, or `read_text($files)` with a typed `json_transform` for
+5. Name the fields: `read_json($files, columns = {...})`, or `read_raw($files)` with a typed `json_transform` for
    files over a few MB. One batch alone cannot infer the type of a field that is missing or null in all its files,
    and read_json holds buffers of twice the largest object for every file it reads.
 6. Use shapes that can spill to disk. Newest row per key over a big table:
