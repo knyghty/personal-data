@@ -74,7 +74,7 @@ self: {
     machine.succeed("systemctl start personal-data-import.service")
     zst = "/var/lib/personal-data/raw/test/kind/2026/12/20/one.json.zst"
     machine.succeed(f"test $(stat -c %U {zst}) = personal-data-collector")
-    machine.succeed(f"sudo -u personal-data-query cat /var/lib/personal-data/query/raw/test/kind/2026/12/20/one.json.zst > /dev/null")
+    machine.succeed("sudo -u personal-data-query cat /var/lib/personal-data/query/raw/test/kind/2026/12/20/one.json.zst > /dev/null")
     machine.succeed("test $(stat -c %U /var/lib/personal-data/query/logs/queries/2026/12/20) = personal-data-query")
     machine.succeed("sudo -u personal-data-query touch /var/lib/personal-data/query/logs/queries/2026/12/20/new")
 
