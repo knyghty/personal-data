@@ -73,7 +73,7 @@ def statements(sql: str) -> list[str]:
 
 # Part of every table's key: changing it rebuilds every table, incremental ones from all their files, as after a
 # change to every statement. 2026-12-03: a full rebuild under the 1 GB build limit; 2026-12-03b: again, to measure
-# the build after reading the big Withings and DNS files with read_text.
+# the build after reading the big Withings and DNS files with read_raw.
 EPOCH = "2026-12-03b"
 
 
