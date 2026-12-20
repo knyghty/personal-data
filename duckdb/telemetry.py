@@ -35,6 +35,11 @@ def sample(context) -> float:
     return 0.0 if scope.get("path") == "/health" else 1.0
 
 
+def release() -> str | None:
+    """The running release: RELEASE (the flake's revision on a NixOS host), else the tag of Fly's image."""
+    return os.environ.get("RELEASE") or os.environ.get("FLY_IMAGE_REF", "").rsplit(":", 1)[-1] or None
+
+
 def init(component: str) -> None:
     sentry_sdk.init(
         dsn=os.environ.get("SENTRY_DSN") or None,
@@ -46,7 +51,7 @@ def init(component: str) -> None:
         enable_logs=True,
         integrations=[LoggingIntegration(sentry_logs_level=None)],
         # The release is the deployed image; Fly sets the image ref.
-        release=os.environ.get("FLY_IMAGE_REF", "").rsplit(":", 1)[-1] or None,
+        release=release(),
         server_name=component,
     )
     sentry_sdk.set_tag("component", component)

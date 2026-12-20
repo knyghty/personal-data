@@ -17,8 +17,8 @@ Every route sits under /<MCP_TOKEN>/, so the URL is the credential:
 With SENTRY_DSN set, tool calls, builds and each wake are traced in Sentry; see telemetry.py. Every tool call and
 /sql query is logged for good to logs/queries/ in the bucket, and for 30 days to Sentry Logs; see querylog.py.
 
-The process exits after IDLE_SECONDS without a person's requests (MCP tool calls, web pages) or builds, which stops
-the machine; the next request starts it again. Machine traffic (ingest, status, /sql, health) keeps it up only
+With IDLE_SECONDS=0 the process stays up. Otherwise it exits after IDLE_SECONDS without a person's requests (MCP tool
+calls, web pages) or builds, which stops the machine; the next request starts it again. Machine traffic (ingest, status, /sql, health) keeps it up only
 MACHINE_IDLE_SECONDS, so the hourly ingest wake ends soon after its build.
 """
 
@@ -132,13 +132,14 @@ def _attach() -> duckdb.DuckDBPyConnection:
     )
     try:
         # The bucket's secret, for the lake's data and the query log (querylog.py) in it.
-        con.execute(sync.secret())
+        sync.use_bucket(con)
         con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS personal (READ_ONLY)")
         # Files outside raw/ and the lake stay unreadable, and queries cannot change the settings back.
         # Loaded before the configuration is locked, so queries can call read_xlsx on a workbook in raw/.
         con.execute("LOAD excel")
         # And httpfs, so queries can read the query log in the bucket; the lake loads it only when it reads data.
-        con.execute("LOAD httpfs")
+        if not sync.LOCAL:
+            con.execute("LOAD httpfs")
         # The query log too (querylog.py), so the connector can find common queries.
         con.execute(f"SET allowed_directories = ['{ROOT}/raw/', '{LAKE_DATA}', '{CATALOG}', '{querylog.PREFIX}']")
         con.execute("SET GLOBAL TimeZone = 'UTC'; SET enable_external_access = false; SET lock_configuration = true")
@@ -299,17 +300,21 @@ def build_sync(paths: list[str], reconcile: bool = False, force: bool = False) -
     global build_started, last_exit, catalog_generation
     with build_lock, sentry_sdk.start_transaction(op="build", name="ingest and build") as txn:
         txn.set_data("paths", len(paths))
-        with sentry_sdk.start_span(op="sync.download", name="download ingested files"):
-            con = sync.connect()
-            got = sync.download(con, sync.keys(paths))
-        marker = os.path.join(ROOT, ".reconciled")
-        due = not os.path.exists(marker) or time.time() - os.path.getmtime(marker) > RECONCILE_SECONDS
-        if reconcile or due:
-            with sentry_sdk.start_span(op="sync.reconcile", name="list the bucket for missing files"):
-                got += sync.reconcile(con)
-            with open(marker, "w"):
-                pass
-        con.close()
+        if sync.LOCAL:
+            # The collector wrote the files here already: they count as arrived.
+            got = len(paths)
+        else:
+            with sentry_sdk.start_span(op="sync.download", name="download ingested files"):
+                con = sync.connect()
+                got = sync.download(con, sync.keys(paths))
+            marker = os.path.join(ROOT, ".reconciled")
+            due = not os.path.exists(marker) or time.time() - os.path.getmtime(marker) > RECONCILE_SECONDS
+            if reconcile or due:
+                with sentry_sdk.start_span(op="sync.reconcile", name="list the bucket for missing files"):
+                    got += sync.reconcile(con)
+                with open(marker, "w"):
+                    pass
+            con.close()
         txn.set_data("downloaded", got)
         print(f"sync: {got} files downloaded", file=sys.stderr, flush=True)
         # The build's output goes straight to the machine's log, so a build that is killed still shows how far it got.
@@ -570,7 +575,8 @@ def report_start() -> None:
 async def lifespan(app: Starlette):
     report_start()
     threading.Thread(target=worker, daemon=True).start()
-    threading.Thread(target=watchdog, daemon=True).start()
+    if IDLE_SECONDS:  # 0 keeps the server up, as on a host of its own
+        threading.Thread(target=watchdog, daemon=True).start()
     # Catch up on files that arrived while the machine was stopped or restarting.
     work.set()
     async with mcp.session_manager.run():

@@ -1,6 +1,7 @@
 """Keep a local copy of the bucket's raw/ under RAW_ROOT, gunzipped, for build.py and read_json.
 
-The collector names each new file in its ingest call; `reconcile` lists the bucket for anything a call missed.
+The collector names each new file in its ingest call; `reconcile` lists the bucket for anything a call missed. With
+RAW_LOCAL set there is no bucket: the collector writes raw/ under RAW_ROOT itself, and nothing is downloaded.
 """
 
 import gzip
@@ -13,6 +14,7 @@ BUCKET = os.environ.get("BUCKET_NAME", "personal-data-raw")
 # The directory that holds raw/, so raw/<source>/... resolves from it as it did in the repo.
 ROOT = os.environ.get("RAW_ROOT", "/data")
 BATCH = 100
+LOCAL = bool(os.environ.get("RAW_LOCAL"))
 
 
 def secret() -> str:
@@ -26,6 +28,12 @@ def secret() -> str:
         f"CREATE OR REPLACE SECRET bucket (TYPE s3, KEY_ID {quoted('AWS_ACCESS_KEY_ID')}, "
         f"SECRET {quoted('AWS_SECRET_ACCESS_KEY')}, ENDPOINT '{endpoint}', REGION {quoted('AWS_REGION', 'auto')})"
     )
+
+
+def use_bucket(con: duckdb.DuckDBPyConnection) -> None:
+    """Give `con` the bucket's secret, unless there is no bucket."""
+    if not LOCAL:
+        con.execute(secret())
 
 
 def connect() -> duckdb.DuckDBPyConnection:

@@ -20,6 +20,7 @@ import duckdb
 import sentry_sdk
 
 import sync
+import telemetry
 
 PREFIX = os.environ.get("QUERY_LOG_PREFIX", f"s3://{sync.BUCKET}/logs/queries/")
 SQL_CHARS = 20_000  # the SQL kept per entry; longer text is cut and `sql_cut` set
@@ -33,13 +34,15 @@ def _connection() -> duckdb.DuckDBPyConnection:
     if _con is None:
         _con = duckdb.connect()
         if PREFIX.startswith("s3://"):
-            _con.execute(sync.secret())
+            sync.use_bucket(_con)
     return _con
 
 
 def _write(path: str, entry: dict) -> None:
     try:
         with _lock:
+            if not path.startswith("s3://"):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
             _connection().execute(
                 f"COPY (SELECT unnest(?::JSON[]) AS entry) TO '{path}' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '')",
                 [[json.dumps(entry, ensure_ascii=False)]],
@@ -67,7 +70,7 @@ def record(
         "duration_ms": round(duration_ms, 1),
         "rows": rows,
         "error": error,
-        "release": os.environ.get("FLY_IMAGE_REF", "").rsplit(":", 1)[-1] or None,
+        "release": telemetry.release(),
         **extra,
     }
     attributes = {f"query.{k}": v for k, v in entry.items() if v is not None and k not in ("at", "sql")}
