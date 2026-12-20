@@ -12,6 +12,17 @@ self: {
           MCP_TOKEN=test-token
           SESSION_SECRET=test-session
         ''}";
+        # A local directory stands in for the bucket.
+        import = {
+          enable = true;
+          environmentFile = "${pkgs.writeText "import.env" ''
+            RCLONE_CONFIG_TIGRIS_TYPE=local
+            BUCKET_NAME=/srv/bucket
+            AWS_ACCESS_KEY_ID=unused
+            AWS_SECRET_ACCESS_KEY=unused
+            AWS_ENDPOINT_URL_S3=http://unused
+          ''}";
+        };
         collector = {
           enable = true;
           environmentFile = "${pkgs.writeText "collector.env" ''
@@ -52,6 +63,20 @@ self: {
     assert code in ("200", "500"), code
     status = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/test-token/status"))
     assert status["catalog"] == "ok", status
+
+    # The import turns the bucket's .json.gz into raw/ .json.zst the query server can read, and keeps the
+    # query log the server's own.
+    machine.succeed(
+        "mkdir -p /srv/bucket/raw/test/kind/2026/12/20 /srv/bucket/logs/queries/2026/12/20"
+        " && echo '{}' | gzip > /srv/bucket/raw/test/kind/2026/12/20/one.json.gz"
+        " && echo '{}' > /srv/bucket/logs/queries/2026/12/20/entry.json"
+    )
+    machine.succeed("systemctl start personal-data-import.service")
+    zst = "/var/lib/personal-data/raw/test/kind/2026/12/20/one.json.zst"
+    machine.succeed(f"test $(stat -c %U {zst}) = personal-data-collector")
+    machine.succeed(f"sudo -u personal-data-query cat /var/lib/personal-data/query/raw/test/kind/2026/12/20/one.json.zst > /dev/null")
+    machine.succeed("test $(stat -c %U /var/lib/personal-data/query/logs/queries/2026/12/20) = personal-data-query")
+    machine.succeed("sudo -u personal-data-query touch /var/lib/personal-data/query/logs/queries/2026/12/20/new")
 
     # Nothing listens beyond Caddy.
     for port in (8081, 8082):

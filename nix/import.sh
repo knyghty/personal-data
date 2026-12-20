@@ -3,9 +3,13 @@
 # collector writes them here. Then the query server is asked to build. Safe to run again: it only adds.
 : "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}" "${AWS_ENDPOINT_URL_S3:?}" "${BUCKET_NAME:?}" "${MCP_TOKEN:?}"
 dir=$STATE_DIR
-export RCLONE_CONFIG_TIGRIS_TYPE=s3 RCLONE_CONFIG_TIGRIS_PROVIDER=Other
-export RCLONE_CONFIG_TIGRIS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID RCLONE_CONFIG_TIGRIS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
-export RCLONE_CONFIG_TIGRIS_ENDPOINT=$AWS_ENDPOINT_URL_S3
+# The remote is configured from the environment only; the VM test points it at a local directory.
+export RCLONE_CONFIG=/dev/null
+export RCLONE_CONFIG_TIGRIS_TYPE=${RCLONE_CONFIG_TIGRIS_TYPE:-s3}
+if [ "$RCLONE_CONFIG_TIGRIS_TYPE" = s3 ]; then
+  export RCLONE_CONFIG_TIGRIS_PROVIDER=Other RCLONE_CONFIG_TIGRIS_ENDPOINT=$AWS_ENDPOINT_URL_S3
+  export RCLONE_CONFIG_TIGRIS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID RCLONE_CONFIG_TIGRIS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+fi
 
 rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/raw" "$dir/import/raw"
 # As the query server's user: a day's directory made by root would refuse the server's own entries until the chown.
@@ -14,6 +18,7 @@ chown -R personal-data-query:personal-data-query "$dir/query/logs"
 setpriv --reuid personal-data-query --regid personal-data-query --clear-groups \
   rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/logs/queries" \
   "$dir/query/logs/queries"
+chown -R personal-data-query:personal-data-query "$dir/query/logs"
 
 convert() {
   source=$1
@@ -39,6 +44,7 @@ export dir
 # shellcheck disable=SC2016
 find "$dir/import/raw" -type f -print0 \
   | xargs -0 -r -n 64 -P 3 bash -c 'set -euo pipefail; for f; do convert "$f"; done' _
+chown -R personal-data-collector:personal-data "$dir/raw"
 echo "raw: $(find "$dir/raw" -type f | wc -l) files"
 
 curl -fsS -X POST --max-time 30 "http://127.0.0.1:$QUERY_PORT/$MCP_TOKEN/ingest" \

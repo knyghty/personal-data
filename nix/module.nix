@@ -14,6 +14,8 @@ let
   importScript = pkgs.writeShellApplication {
     name = "personal-data-import";
     runtimeInputs = with pkgs; [
+      bash
+      getent
       rclone
       gzip
       zstd
@@ -238,11 +240,7 @@ in
         STATE_DIR = dir;
         QUERY_PORT = toString cfg.query.port;
       };
-      script = ''
-        ${lib.getExe importScript}
-        chown -R personal-data-collector:personal-data ${dir}/raw
-        chown -R personal-data-query:personal-data-query ${dir}/query/logs
-      '';
+      script = lib.getExe importScript;
       serviceConfig = {
         Type = "oneshot";
         EnvironmentFile = lib.filter (file: file != null) [
