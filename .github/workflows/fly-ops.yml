@@ -12,11 +12,11 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2."
         type: choice
-        options: [status, start, restart, memory, vm, rollback, gzip-size]
+        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest]
       arg:
-        description: Argument of memory, vm or rollback
+        description: Argument of memory, vm, rollback or memtest
         required: false
         default: ""
 
@@ -88,6 +88,19 @@ jobs:
               sleep 20
               code=$(base64 -w0 .github/scripts/gzip_sizes.py)
               flyctl ssh console -a "$app" -C "uv run --no-project --with zstandard python -c \"import base64; exec(base64.b64decode('$code'))\""
+              kill %1
+              ;;
+            rss)
+              code=$(base64 -w0 .github/scripts/rss.sh)
+              flyctl ssh console -a "$app" -C "sh -c 'echo $code | base64 -d | sh'"
+              ;;
+            memtest)
+              [ "$APP_NAME" = query-server ] || { echo "memtest is for query-server"; exit 1; }
+              [[ "$ARG" =~ ^([A-Z_]+=[A-Za-z0-9.]+( |$))*$ ]] || { echo "arg must be NAME=value pairs"; exit 1; }
+              while true; do curl -fsS -o /dev/null "https://$app.fly.dev/health" || true; sleep 10; done &
+              sleep 20
+              code=$(base64 -w0 .github/scripts/memtest.py)
+              flyctl ssh console -a "$app" -C "env $ARG python -c \"import base64; exec(base64.b64decode('$code'))\""
               kill %1
               ;;
           esac

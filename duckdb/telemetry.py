@@ -68,3 +68,24 @@ def process_start() -> float:
 def peak_mb() -> int:
     """The most memory this process has held so far, in MB (ru_maxrss is KB on Linux)."""
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10
+
+
+def reset_peak() -> None:
+    """Start the process's peak memory over (Linux only), so peak_since_reset_mb gives one step's own peak."""
+    try:
+        with open("/proc/self/clear_refs", "w") as f:
+            f.write("5")
+    except OSError:
+        pass
+
+
+def peak_since_reset_mb() -> int:
+    """The most memory this process has held since reset_peak, in MB; peak_mb where /proc is missing."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) >> 10
+    except OSError:
+        pass
+    return peak_mb()
