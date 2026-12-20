@@ -16,14 +16,15 @@ kill_timeout = "300s"
   DUCKDB_MEMORY_LIMIT = "1GB"
   DUCKDB_THREADS = "2"
   # The build's own limit, lower than the queries': with what Python and the catalog hold besides (about 300 MB), a
-  # build stays under 700 MB. Every table fits since the last ones that held all their rows in memory were rewritten
+  # build stays under 750 MB. Every table fits since the last ones that held all their rows in memory were rewritten
   # to sort or to read file by file (2026-12-20); a table that runs out of memory here needs the same, not a higher
   # limit. Measure with the fly-ops memtest operation. One thread: the machine has one core, and a second thread
   # only doubled the read buffers (a full rebuild took 6 minutes with one, 9 to 11 with two).
   DUCKDB_BUILD_MEMORY_LIMIT = "512MB"
   DUCKDB_BUILD_THREADS = "1"
-  # The daily merge of small files needs more, so it has its own limit and hour (UTC): see build.py.
-  DUCKDB_COMPACT_MEMORY_LIMIT = "768MB"
+  # The daily merge of small files has its own limit and hour (UTC), see build.py: it is the build's largest use of
+  # memory, 850 MB at worst (right after a full rebuild) and far less on a normal day.
+  DUCKDB_COMPACT_MEMORY_LIMIT = "512MB"
   COMPACT_HOUR_UTC = "20"
   # Idle this long after a person's last tool call or page view, the server exits and the machine stops. After the
   # collector's hourly ingest, Home Assistant's poll and other machine requests it waits MACHINE_IDLE_SECONDS.
@@ -51,7 +52,7 @@ kill_timeout = "300s"
 
 # Builds keep one core busy for minutes. On shared-cpu-4x Fly throttled them to a tenth of that (steal 3.6 of 4 vCPUs)
 # and steps took 10 times as long, so the machine stays on a performance core.
-# Measured 2026-12-20 on a full rebuild: the build process peaks at 665 MB in a table and 980 MB in the daily merge,
+# Measured 2026-12-20 on a full rebuild: the build process peaks at 750 MB in a table and 850 MB in the daily merge,
 # the server holds 200 MB idle and its queries up to DUCKDB_MEMORY_LIMIT more.
 [[vm]]
   size = "performance-1x"

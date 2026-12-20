@@ -11,6 +11,8 @@ A statement marked `-- incremental: <glob> ...` reads `$files`, batches of files
 to its table; it starts over when the query changes, while a changed glob list only reads the new files. With
 `-- merge: <column>, ...` as well, a row whose key is already in the table replaces the old row instead. A table
 marked `-- partition: <expr>, ...` is created empty, partitioned by those expressions, and then filled.
+`-- option: <name> <value>` sets a DuckLake option on the table, such as target_file_size, when an incremental table is
+created and before the daily merge.
 Every other table is rebuilt only when its statement changed, the files its globs match changed, or a table it
 reads was rebuilt in this run. A statement that reads no files and no tables runs every time.
 
@@ -46,11 +48,13 @@ BATCH_BYTES = 64 << 20
 # that hour on each day, so the day's largest use of memory comes at a known time.
 COMPACT_MEMORY_LIMIT = os.environ.get("DUCKDB_COMPACT_MEMORY_LIMIT")
 COMPACT_HOUR = os.environ.get("COMPACT_HOUR_UTC")
+COMPACT_MAX_FILE_SIZE = os.environ.get("COMPACT_MAX_FILE_SIZE")  # bytes
 # A statement that holds at least this much memory is printed with its peak, however quick it was.
 PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
 PARTITION = re.compile(r"^-- partition: (.+)$", re.M)
 MERGE = re.compile(r"^-- merge: (.+)$", re.M)
+OPTION = re.compile(r"^-- option: (\w+) (\S+)$", re.M)
 CREATE = re.compile(r"CREATE OR REPLACE TABLE (\S+) AS\s+(.*)", re.S)
 COMMENT = re.compile(r"^COMMENT ON TABLE (\S+) IS", re.M)
 GLOB = re.compile(r"'((?:raw|duckdb)/[^']+)'")
@@ -261,6 +265,13 @@ def create(con: duckdb.DuckDBPyConnection, stmt: str, name: str, body: str) -> N
     con.commit()
 
 
+def set_options(con: duckdb.DuckDBPyConnection, name: str, pairs: list[tuple[str, str]]) -> None:
+    """Set DuckLake options on a table that is committed."""
+    schema, table = name.split(".") if "." in name else ("main", name)
+    for key, value in pairs:
+        con.execute(f"CALL lake.set_option('{key}', '{value}', schema => '{schema}', table_name => '{table}')")
+
+
 def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) -> bool:
     """Append the files not read before. Returns whether the table changed."""
     if not (m := CREATE.search(stmt)):
@@ -285,6 +296,7 @@ def incremental(con: duckdb.DuckDBPyConnection, stmt: str, patterns: list[str]) 
             con.execute(f"CREATE TABLE {name} AS SELECT * FROM ({query}) LIMIT 0")
             if partitioned:
                 con.execute(f"ALTER TABLE {name} SET PARTITIONED BY ({partitioned.group(1)})")
+            set_options(con, name, OPTION.findall(stmt))
         con.begin()
         if keys:
             # Later files win: a row whose key is already in the table replaces it.
@@ -320,6 +332,11 @@ def build() -> tuple[int, int]:
         con = connect()
     state = State(con)
     built = state.all()
+    # For build_info: what the build before this one and the last daily merge held at their peak, to size the machine.
+    previous, merged = state.get("build_peak"), state.get("merge_peak")
+    con.execute(f"SET VARIABLE previous_build_peak_mb = {int(previous[1]) if previous else 'NULL'}")
+    merge_at, merge_peak = merged[1].split(":") if merged else ("NULL", "NULL")
+    con.execute(f"SET VARIABLE last_merge_at = {merge_at}; SET VARIABLE last_merge_peak_mb = {merge_peak}")
     # Asking the catalog whether a table exists after a commit reloads the whole catalog, about 25 seconds each time:
     # read the tables once and keep the set up to date instead.
     present = existing(con)
@@ -328,6 +345,7 @@ def build() -> tuple[int, int]:
     definitions: dict[str, str] = {}  # their statements, with those of the variables and macros they use
     rebuilt: set[str] = set()
     failed: list[str] = []
+    options: dict[str, list[tuple[str, str]]] = {}  # DuckLake options of tables, from `-- option:` lines
     with open(SQL) as f:
         sql = f.read()
     # Each statement's own peak, with the peak reset before it (Linux): the table that needs the memory shows as itself
@@ -401,6 +419,8 @@ def build() -> tuple[int, int]:
             con.execute("SET preserve_insertion_order = false")
         if create_m and name:
             tables.append(name)
+            if found := OPTION.findall(stmt):
+                options[name] = found
         stmt_peak = telemetry.peak_since_reset_mb()
         peak = max(peak, stmt_peak)
         if span:
@@ -417,7 +437,7 @@ def build() -> tuple[int, int]:
     telemetry.reset_peak()
     compact_started = time.monotonic()
     with sentry_sdk.start_span(op="build.compact", name="compact") as span:
-        if error := compact(con, state):
+        if error := compact(con, state, options):
             failed.append(error)
             print(error, file=sys.stderr)
             span.set_status("internal_error")
@@ -427,6 +447,7 @@ def build() -> tuple[int, int]:
     print(f"compacted in {time.monotonic() - compact_started:.0f}s, peak {compact_peak} MB", file=sys.stderr)
     peak = max(peak, compact_peak)
     print(f"build peak {peak} MB", file=sys.stderr)
+    state.set("build_peak", "", str(peak))
     return (1 if failed else 0), peak
 
 
@@ -448,7 +469,7 @@ def merge_due(last: float | None, now: float) -> bool:
     return last < start
 
 
-def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
+def compact(con: duckdb.DuckDBPyConnection, state: State, options: dict[str, list[tuple[str, str]]]) -> str | None:
     """After every build, expire snapshots older than an hour; once a day, also merge small files and delete the
     files nothing lists. Returns the error of a merge that failed, as a line for the build's failures.
 
@@ -463,17 +484,45 @@ def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
     if not merge_due(float(last[1]) if last else None, time.time()):
         return None
     limit = con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0]
+    tables = con.execute(
+        "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY ALL"
+    ).fetchall()
+    # Files this large already are left alone: merging them into files of DuckLake's target size (512 MB) only
+    # rewrites data that is fine as it is, and holds the most memory of anything in the build.
+    size = f", max_file_size => {int(COMPACT_MAX_FILE_SIZE)}" if COMPACT_MAX_FILE_SIZE else ""
+    errors = []
+    merge_peak = 0
+    # Again every day, for a table made before its `-- option:` lines were written.
+    for name, pairs in options.items():
+        try:
+            set_options(con, name, pairs)
+        except duckdb.Error as e:
+            errors.append(f"{name}: options: {str(e).splitlines()[0]}")
     try:
         if COMPACT_MEMORY_LIMIT:
             con.execute(f"SET memory_limit = '{COMPACT_MEMORY_LIMIT}'")
-        con.execute("CALL ducklake_merge_adjacent_files('lake')")
+        # A table at a time, so one that fails does not keep the others from merging, and its peak is its own.
+        for schema, table in tables:
+            started = time.monotonic()
+            telemetry.reset_peak()
+            try:
+                con.execute(f"CALL ducklake_merge_adjacent_files('lake', '{table}', schema => '{schema}'{size})")
+            except duckdb.Error as e:
+                errors.append(f"{schema}.{table}: {str(e).splitlines()[0]}")
+            took, table_peak = time.monotonic() - started, telemetry.peak_since_reset_mb()
+            merge_peak = max(merge_peak, table_peak)
+            if took > 5 or table_peak >= PRINT_PEAK_MB:
+                print(f"  {took:.0f}s, peak {table_peak} MB: merge {schema}.{table}", file=sys.stderr, flush=True)
         # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
         con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
     except duckdb.Error as e:
-        # Not recorded as done, so the next build tries again.
-        return f"compact: {str(e).splitlines()[0]}"
+        errors.append(str(e).splitlines()[0])
     finally:
         con.execute(f"SET memory_limit = '{limit}'")
+    state.set("merge_peak", "", f"{time.time():.0f}:{merge_peak}")
+    if errors:
+        # Not recorded as done, so the next build tries again.
+        return f"compact: {'; '.join(errors)}"
     state.set("compacted", "", str(time.time()))
     return None
 

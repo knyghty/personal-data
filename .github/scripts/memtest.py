@@ -49,9 +49,9 @@ if ref := os.environ.get("REF"):
         with urllib.request.urlopen(url, timeout=60) as r, open(f"{app}/{name}", "wb") as f:
             f.write(r.read())
     print(f"build.py and tables.sql from {ref}")
-print("settings:", {k: v for k, v in env.items() if k.startswith(("DUCKDB_", "MALLOC_"))}, flush=True)
+print("settings:", {k: v for k, v in env.items() if k.startswith(("DUCKDB_", "MALLOC_", "COMPACT_"))}, flush=True)
 started, code = time.monotonic(), None
-PASS = re.compile(r"^  \d+s, peak \d+ MB: [\w.]+$|^build peak \d+ MB$|^compacted in \d+s, peak \d+ MB$")
+PASS = re.compile(r"^  \d+s, peak \d+ MB: (merge )?[\w.]+$|^build peak \d+ MB$|^compacted in \d+s, peak \d+ MB$")
 # A failed table's line is `<table>: <error>`: only the table and the kind of error pass.
 FAILED = re.compile(r"^([\w.]+): ((?:[A-Za-z]+ )*Error|[A-Za-z]+Exception)?")
 try:
@@ -63,6 +63,10 @@ try:
         line = line.rstrip("\n")
         if PASS.match(line):
             print(line, flush=True)
+        elif line.startswith("compact: "):
+            for table, kind in re.findall(r"([\w.]+): ((?:[A-Za-z]+ )*Error)", line[9:]):
+                print(f"failed: merge {table} ({kind})", flush=True)
+            print("failed: compact", flush=True)
         elif (m := FAILED.match(line)) and not line.endswith(" new files"):
             print(f"failed: {m.group(1)} ({m.group(2) or 'error'})", flush=True)
     code = build.wait()
