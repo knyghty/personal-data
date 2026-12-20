@@ -12,9 +12,9 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed. compare-next (query-server): the build status of the query server on scriptorium and every table whose row count differs from Fly's."
         type: choice
-        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures]
+        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures, compare-next]
       arg:
         description: Argument of memory, vm, rollback or memtest
         required: false
@@ -115,5 +115,14 @@ jobs:
               [ "$APP_NAME" = query-server ] || { echo "failures is for query-server"; exit 1; }
               code=$(base64 -w0 .github/scripts/failures.py)
               flyctl ssh console -a "$app" -C "python -c \"import base64; exec(base64.b64decode('$code'))\""
+              ;;
+            compare-next)
+              [ "$APP_NAME" = query-server ] || { echo "compare-next is for query-server"; exit 1; }
+              curl -fsS -o /dev/null "https://$app.fly.dev/health" || true
+              sleep 10
+              MCP_TOKEN=$(flyctl ssh console -a "$app" -q -C "printenv MCP_TOKEN" | tr -d '\r\n')
+              [ -n "$MCP_TOKEN" ] || { echo "no MCP_TOKEN"; exit 1; }
+              echo "::add-mask::$MCP_TOKEN"
+              MCP_TOKEN="$MCP_TOKEN" python3 .github/scripts/compare_next.py
               ;;
           esac
