@@ -30,8 +30,6 @@ from contextlib import closing
 
 import duckdb
 import sentry_sdk
-from openpyxl import load_workbook
-from pypdf import PdfReader
 
 import telemetry
 from sync import secret
@@ -43,6 +41,11 @@ DATA = os.environ.get("LAKE_DATA", "lake/")
 # two more snapshots, and each snapshot makes the next catalog read slower.
 STATE = os.environ.get("BUILD_STATE", os.path.join(os.path.dirname(os.path.abspath(CATALOG)), "build_state.sqlite"))
 BATCH_BYTES = 64 << 20
+# The daily merge of small files rewrites whole tables and can need more memory than building them: it gets its own
+# limit (DUCKDB_COMPACT_MEMORY_LIMIT, else the build's), and with COMPACT_HOUR_UTC set it runs in the first build from
+# that hour on each day, so the day's largest use of memory comes at a known time.
+COMPACT_MEMORY_LIMIT = os.environ.get("DUCKDB_COMPACT_MEMORY_LIMIT")
+COMPACT_HOUR = os.environ.get("COMPACT_HOUR_UTC")
 # A statement that holds at least this much memory is printed with its peak, however quick it was.
 PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
@@ -124,6 +127,8 @@ def reads(stmt: str, tables: list[str]) -> list[str]:
 def pdf_pages(path: str) -> list[str]:
     """The text of each page of the PDF at `path`, for tables.sql. An unreadable file has no pages."""
     try:
+        from pypdf import PdfReader  # here, so a build that reads no PDF does not hold the library in memory
+
         return [page.extract_text() or "" for page in PdfReader(path).pages]
     except Exception as e:  # a damaged or password-protected file must not fail the build
         print(f"pdf_pages: {path}: {e}", file=sys.stderr)
@@ -135,6 +140,8 @@ def xlsx_pages(path: str) -> list[str]:
     non-empty rows with cells separated by tabs. Formulas give the value Excel last saved, not the formula. An
     unreadable file has no pages."""
     try:
+        from openpyxl import load_workbook  # here, like PdfReader
+
         book = load_workbook(path, read_only=True, data_only=True)
     except Exception as e:  # a damaged or encrypted file must not fail the build
         print(f"xlsx_pages: {path}: {e}", file=sys.stderr)
@@ -216,6 +223,9 @@ class State:
 
     def set(self, tbl: str, digest: str, inputs: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO built VALUES (?, ?, ?)", [tbl, digest, inputs])
+
+    def forget(self, tbl: str) -> None:
+        self.db.execute("DELETE FROM built WHERE tbl = ?", [tbl])
 
 
 def existing(con: duckdb.DuckDBPyConnection) -> set[str]:
@@ -332,6 +342,7 @@ def build() -> tuple[int, int]:
         span = sentry_sdk.start_span(op="build.table", name=name) if create_m and name else None
         was_rebuilt, was_failed = name in rebuilt, len(failed)
         ordered = False
+        record = None
         try:
             # Macros live in this session only, so they never add a snapshot to the catalog.
             text = stmt.replace("CREATE OR REPLACE MACRO", "CREATE OR REPLACE TEMP MACRO")
@@ -377,6 +388,11 @@ def build() -> tuple[int, int]:
             line = f"{name or stmt[:60]}: {str(e).splitlines()[0]}"
             if "No files found" not in str(e) and "does not exist" not in str(e):
                 failed.append(line)
+            # Without its record the table is built again by the next build, and stays listed as failed until it
+            # succeeds. With the record kept, a table whose files had not changed was skipped from then on: it stayed
+            # stale and the next build's list of failures no longer named it (apple_heart_rate, 2026-12-10 to 12-20).
+            if record:
+                state.forget(record)
             print(line, file=sys.stderr)
             # The machine's log is the only other place the error shows; on the span it can be read in Sentry.
             if span:
@@ -397,38 +413,69 @@ def build() -> tuple[int, int]:
         if (took := time.monotonic() - started) > 5 or stmt_peak >= PRINT_PEAK_MB:
             print(f"  {took:.0f}s, peak {stmt_peak} MB: {name or stmt.splitlines()[-1][:80]}", file=sys.stderr, flush=True)
     print(f"rebuilt {len(rebuilt)} of {len(tables)} tables: {', '.join(sorted(rebuilt))}", file=sys.stderr)
-    if path := os.environ.get("BUILD_FAILURES"):
-        with open(path + ".tmp", "w") as f:
-            f.write("".join(line + "\n" for line in failed))
-        os.replace(path + ".tmp", path)
+    write_failures(failed)
     telemetry.reset_peak()
-    with sentry_sdk.start_span(op="build.compact", name="compact"):
-        compact(con, state)
+    compact_started = time.monotonic()
+    with sentry_sdk.start_span(op="build.compact", name="compact") as span:
+        if error := compact(con, state):
+            failed.append(error)
+            print(error, file=sys.stderr)
+            span.set_status("internal_error")
+            write_failures(failed)
     con.close()
-    peak = max(peak, telemetry.peak_since_reset_mb())
+    compact_peak = telemetry.peak_since_reset_mb()
+    print(f"compacted in {time.monotonic() - compact_started:.0f}s, peak {compact_peak} MB", file=sys.stderr)
+    peak = max(peak, compact_peak)
     print(f"build peak {peak} MB", file=sys.stderr)
     return (1 if failed else 0), peak
 
 
-def compact(con: duckdb.DuckDBPyConnection, state: State) -> None:
+def write_failures(failed: list[str]) -> None:
+    if path := os.environ.get("BUILD_FAILURES"):
+        with open(path + ".tmp", "w") as f:
+            f.write("".join(line + "\n" for line in failed))
+        os.replace(path + ".tmp", path)
+
+
+def merge_due(last: float | None, now: float) -> bool:
+    """Whether the daily merge should run: a day after the last one, or with COMPACT_HOUR_UTC set, when the last one
+    was before the most recent start of that hour."""
+    if last is None:
+        return True
+    if not COMPACT_HOUR:
+        return now - last >= 86400
+    start = now - (now - int(COMPACT_HOUR) * 3600) % 86400
+    return last < start
+
+
+def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
     """After every build, expire snapshots older than an hour; once a day, also merge small files and delete the
-    files nothing lists.
+    files nothing lists. Returns the error of a merge that failed, as a line for the build's failures.
 
     Every rebuilt table and every incremental batch adds a snapshot, a table version and files, and reading the
     catalog after a commit or on ATTACH gets slower with each one: a day's 20,000 snapshots made a rebuilt table
     cost about 25 seconds of catalog reads, and a week of them made ATTACH take 30 seconds and an expiry 90 minutes.
     An hour's worth expires in seconds.
     """
-    started = time.monotonic()
     con.execute("CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 1 HOUR)")
     con.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
     last = state.get("compacted")
-    if not last or time.time() - float(last[1]) >= 86400:
+    if not merge_due(float(last[1]) if last else None, time.time()):
+        return None
+    limit = con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0]
+    try:
+        if COMPACT_MEMORY_LIMIT:
+            con.execute(f"SET memory_limit = '{COMPACT_MEMORY_LIMIT}'")
         con.execute("CALL ducklake_merge_adjacent_files('lake')")
         # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
         con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
-        state.set("compacted", "", str(time.time()))
-    print(f"compacted in {time.monotonic() - started:.0f}s", file=sys.stderr)
+    except duckdb.Error as e:
+        # Not recorded as done, so the next build tries again.
+        return f"compact: {str(e).splitlines()[0]}"
+    finally:
+        con.execute(f"SET memory_limit = '{limit}'")
+    state.set("compacted", "", str(time.time()))
+    return None
 
 
 if __name__ == "__main__":
