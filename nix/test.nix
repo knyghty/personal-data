@@ -28,6 +28,8 @@ self: {
     };
 
   testScript = ''
+    import json
+
     machine.wait_for_unit("personal-data-query.service")
     machine.wait_for_unit("personal-data-collector.service")
     machine.wait_for_unit("caddy.service")
@@ -42,10 +44,14 @@ self: {
     machine.succeed("sudo -u personal-data-query ls /var/lib/personal-data/query/raw/")
     machine.fail("sudo -u personal-data-query ls /var/lib/personal-data/collector/")
 
-    # A build from an empty raw/ attaches the lake with the packaged extensions and answers.
-    machine.succeed("curl -fsS -X POST --max-time 600 http://127.0.0.1:8082/test-token/rebuild")
-    status = machine.succeed("curl -fsS http://127.0.0.1:8082/test-token/status")
-    assert "catalog" in status, status
+    # A build from an empty raw/ attaches the lake with the packaged extensions and writes build_info; the
+    # tables that need source files fail, so the rebuild may answer 500. The catalog check reads build_info.
+    code = machine.succeed(
+        "curl -sS -o /dev/null -w '%{http_code}' -X POST --max-time 600 http://127.0.0.1:8082/test-token/rebuild"
+    )
+    assert code in ("200", "500"), code
+    status = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/test-token/status"))
+    assert status["catalog"] == "ok", status
 
     # Nothing listens beyond Caddy.
     for port in (8081, 8082):
