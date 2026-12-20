@@ -442,10 +442,13 @@ QUALIFY row_number() OVER (PARTITION BY ts ORDER BY fetched_at DESC) = 1;
 -- Luchtmeetnet -------------------------------------------------------------------
 
 -- timestamp_measured is the end of the hour a value averages; hour is its start. The API gives no units.
+-- Only files not read before, merged in by station, component and hour: a later file's value replaces the earlier one.
+-- incremental: raw/luchtmeetnet/measurement/**/*.json raw/luchtmeetnet/lki/**/*.json
+-- merge: station, component, hour
 CREATE OR REPLACE TABLE air_quality_measured_hour AS
 SELECT m.station_number AS station, m.formula AS component, m.timestamp_measured - INTERVAL 1 HOUR AS hour, m.value,
        CASE m.formula WHEN 'LKI' THEN 'index' WHEN 'PS' THEN 'particles/cm³' ELSE 'µg/m³' END AS unit
-FROM read_json(['raw/luchtmeetnet/measurement/**/*.json', 'raw/luchtmeetnet/lki/**/*.json'],
+FROM read_json($files,
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON',
                           response: 'STRUCT(data STRUCT(station_number VARCHAR, formula VARCHAR, value DOUBLE, timestamp_measured TIMESTAMPTZ)[])'}),
      unnest(response.data) AS t(m)
@@ -616,6 +619,9 @@ FROM read_json(['raw/bunq/monetary_account/**/*.json', 'raw/bunq_business/moneta
      unnest(response.Response) AS t(a)
 QUALIFY row_number() OVER (PARTITION BY day, account_id ORDER BY fetched_at DESC) = 1;
 
+-- Only files not read before, merged in by id: a later file's copy of a payment replaces the earlier one.
+-- incremental: raw/bunq/payment/**/*.json raw/bunq_business/payment/**/*.json
+-- merge: id
 CREATE OR REPLACE TABLE bunq_payment AS
 SELECT (p->>'id')::BIGINT AS id, (p->>'created')::TIMESTAMP AT TIME ZONE 'UTC' AS ts,
        (p->>'monetary_account_id')::BIGINT AS account_id,
@@ -624,12 +630,15 @@ SELECT (p->>'id')::BIGINT AS id, (p->>'created')::TIMESTAMP AT TIME ZONE 'UTC' A
        p->'counterparty_alias'->>'display_name' AS counterparty, p->'counterparty_alias'->>'iban' AS counterparty_iban,
        p->'alias'->>'iban' AS own_iban, (p->'balance_after_mutation'->>'value')::DECIMAL(14,2) AS balance_after,
        p->>'merchant_reference' AS merchant_reference, (p->>'scheduled_id')::BIGINT AS scheduled_id, (p->>'batch_id')::BIGINT AS batch_id
-FROM read_json(['raw/bunq/payment/**/*.json', 'raw/bunq_business/payment/**/*.json'],
+FROM read_json($files,
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(item), (SELECT item->'Payment') AS u(p)
 QUALIFY row_number() OVER (PARTITION BY p->>'id' ORDER BY filename DESC) = 1;
 
+-- Only files not read before, merged in by id, like bunq_payment.
+-- incremental: raw/bunq/mastercard_action/**/*.json raw/bunq_business/mastercard_action/**/*.json
+-- merge: id
 CREATE OR REPLACE TABLE bunq_card_action AS
 SELECT (m->>'id')::BIGINT AS id, (m->>'created')::TIMESTAMP AT TIME ZONE 'UTC' AS ts,
        (m->>'monetary_account_id')::BIGINT AS account_id,
@@ -641,7 +650,7 @@ SELECT (m->>'id')::BIGINT AS id, (m->>'created')::TIMESTAMP AT TIME ZONE 'UTC' A
        m->>'decision' AS decision, m->>'decision_description' AS decision_description,
        (m->>'card_id')::BIGINT AS card_id,
        coalesce(m->>'merchant_category_code', m->'counterparty_alias'->>'merchant_category_code') AS mcc
-FROM read_json(['raw/bunq/mastercard_action/**/*.json', 'raw/bunq_business/mastercard_action/**/*.json'],
+FROM read_json($files,
                columns = {fetched_at: 'TIMESTAMPTZ', request: 'JSON', response: 'STRUCT("Response" JSON[], "Pagination" JSON)'},
                filename = true),
      unnest(response.Response) AS t(item), (SELECT item->'MasterCardAction') AS u(m)
@@ -1801,12 +1810,15 @@ ORDER BY station, day, filename DESC;
 -- partition: year(ts), month(ts)
 -- read_text and json_transform rather than read_json, whose 128 MB read buffers ran out of memory from 2026-12-03,
 -- and the newest file's value by aggregate rather than DISTINCT ON over a sort of every row, so it can spill.
+-- Only files not read before, merged in by station, time and parameter: a later file's value replaces the earlier one.
+-- incremental: raw/knmi_edr/ten_minute/**/*.json
+-- merge: station, ts, parameter
 CREATE OR REPLACE TABLE knmi_10min AS
 WITH c AS (
   SELECT regexp_extract(filename, '-(0-20000-0-\d+)\.json$', 1) AS station_id, filename,
          unnest(json_transform(content, '{"response": {"coverages": [{"domain": {"axes": {"t": {"values": ["TIMESTAMPTZ"]}}},
            "ranges": "MAP(VARCHAR, STRUCT(\"values\" DOUBLE[]))"}]}}').response.coverages) AS c
-  FROM read_text('raw/knmi_edr/ten_minute/**/*.json')
+  FROM read_text($files)
 ), p AS (
   SELECT station_id, filename, c.domain.axes.t."values" AS times, unnest(map_entries(c.ranges)) AS r FROM c
 ), v AS (
