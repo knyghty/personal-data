@@ -5,10 +5,12 @@
 SET preserve_insertion_order = false;
 
 -- Each raw JSON file whole, as text: read_text for files that may be compressed (.json.zst, .json.gz) as well as plain.
--- A table reads `content` with json_transform and only the fields it needs, one file at a time.
+-- A table reads `content` with json_transform and only the fields it needs, one file at a time. The reader holds two
+-- buffers of maximum_object_size: 64 MB is above the largest file (Withings intraday, about 40 MB) and keeps them at
+-- 128 MB; 256 MB ran out of memory at the 512 MB build limit.
 CREATE OR REPLACE MACRO read_raw(files) AS TABLE
 SELECT filename, json AS content
-FROM read_json_objects(files, filename = true, format = 'unstructured', maximum_object_size = 268435456);
+FROM read_json_objects(files, filename = true, format = 'unstructured', maximum_object_size = 67108864);
 
 -- build.py sets the variables: the memory (process RSS) of the build before this one and of the last daily merge of
 -- small files at their peak.
