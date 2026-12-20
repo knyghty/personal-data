@@ -6,6 +6,7 @@ self: {
     {
       imports = [ self.nixosModules.default ];
       virtualisation.memorySize = 2048;
+      environment.systemPackages = [ pkgs.zstd ];
       services.personal-data = {
         enable = true;
         query.environmentFile = "${pkgs.writeText "query.env" ''
@@ -75,6 +76,13 @@ self: {
     zst = "/var/lib/personal-data/raw/test/kind/2026/12/20/one.json.zst"
     machine.succeed(f"test $(stat -c %U {zst}) = personal-data-collector")
     machine.succeed("sudo -u personal-data-query cat /var/lib/personal-data/query/raw/test/kind/2026/12/20/one.json.zst > /dev/null")
+    # A file written again under the same name replaces the copy.
+    machine.succeed(
+        "echo '[]' | gzip > /srv/bucket/raw/test/kind/2026/12/20/one.json.gz"
+        " && touch -d tomorrow /srv/bucket/raw/test/kind/2026/12/20/one.json.gz"
+    )
+    machine.succeed("systemctl start personal-data-import.service")
+    machine.succeed(f"zstd -dc {zst} | grep -qx '\\[\\]'")
     machine.succeed("test $(stat -c %U /var/lib/personal-data/query/logs/queries/2026/12/20) = personal-data-query")
     machine.succeed("sudo -u personal-data-query touch /var/lib/personal-data/query/logs/queries/2026/12/20/new")
 
