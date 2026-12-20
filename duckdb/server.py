@@ -128,6 +128,12 @@ def _attach() -> duckdb.DuckDBPyConnection:
             "memory_limit": os.environ.get("DUCKDB_MEMORY_LIMIT", "1GB"),
             "threads": os.environ.get("DUCKDB_THREADS", "2"),
             "file_search_path": ROOT,
+            # Extensions from a read-only directory, as the Nix package ships them, instead of downloading them.
+            **(
+                {"extension_directory": os.environ["DUCKDB_EXTENSION_DIRECTORY"]}
+                if "DUCKDB_EXTENSION_DIRECTORY" in os.environ
+                else {}
+            ),
         },
     )
     try:
@@ -607,7 +613,7 @@ IMPORTED = time.time()
 if __name__ == "__main__":
     config = uvicorn.Config(
         Activity(app),
-        host="0.0.0.0",
+        host=os.environ.get("HOST", "0.0.0.0"),
         port=int(os.environ.get("PORT", "8080")),
         log_level="warning",
         # After the idle exit the listener is closed but the machine still counts as started, so the proxy neither

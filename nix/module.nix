@@ -1,0 +1,312 @@
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.personal-data;
+  inherit (pkgs.stdenv.hostPlatform) system;
+  inherit (self.packages.${system}) collector query;
+  release = self.shortRev or self.dirtyShortRev or "unknown";
+  dir = cfg.stateDir;
+  importScript = pkgs.writeShellApplication {
+    name = "personal-data-import";
+    runtimeInputs = with pkgs; [
+      rclone
+      gzip
+      zstd
+      findutils
+      coreutils
+      curl
+    ];
+    text = builtins.readFile ./import.sh;
+  };
+
+  hardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectClock = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectControlGroups = true;
+    ProtectProc = "invisible";
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_INET6"
+      "AF_UNIX"
+    ];
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    LockPersonality = true;
+    CapabilityBoundingSet = "";
+    SystemCallArchitectures = "native";
+    UMask = "0027";
+    Restart = "on-failure";
+    RestartSec = 5;
+  };
+
+  secretFile =
+    file:
+    lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "An environment file with the ${file} secrets, as sops-nix writes it.";
+    };
+  settings = lib.mkOption {
+    type = lib.types.attrsOf lib.types.str;
+    default = { };
+    description = "More environment variables, for settings that are not secret.";
+  };
+in
+{
+  options.services.personal-data = {
+    enable = lib.mkEnableOption "the personal-data query server";
+
+    stateDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/personal-data";
+      readOnly = true;
+      description = "Holds raw/ (the collector's files), collector/ (its state) and query/ (the lake and logs).";
+    };
+
+    query = {
+      hosts = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "data.carrick.eu" ];
+        description = "Hostnames Caddy serves the query server on; the first is the public one.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8082;
+      };
+      environmentFile = secretFile "query server's MCP_TOKEN, GITHUB_TOKEN, SESSION_SECRET and SENTRY_DSN";
+      inherit settings;
+    };
+
+    import = {
+      enable = lib.mkEnableOption "copying the Tigris bucket's raw files here every 15 minutes, until the cutover";
+      environmentFile = secretFile "bucket's (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, BUCKET_NAME)";
+    };
+
+    collector = {
+      enable = lib.mkEnableOption "the collector and its hourly run";
+      host = lib.mkOption {
+        type = lib.types.str;
+        default = "collector.carrick.eu";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8081;
+      };
+      environmentFile = secretFile "collector's (ADMIN_SECRET, INGEST_URL, the API keys)";
+      inherit settings;
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    users = {
+      groups.personal-data = { };
+      groups.personal-data-query = { };
+      users.personal-data-collector = {
+        isSystemUser = true;
+        group = "personal-data";
+      };
+      users.personal-data-query = {
+        isSystemUser = true;
+        group = "personal-data-query";
+        extraGroups = [ "personal-data" ];
+      };
+    };
+
+    # raw/ belongs to the collector and is readable by its group; the query server reads it through query/raw.
+    systemd.tmpfiles.rules = [
+      "d ${dir} 0755 root root -"
+      "d ${dir}/raw 0750 personal-data-collector personal-data -"
+      "d ${dir}/incoming 0700 personal-data-collector personal-data -"
+      "d ${dir}/collector 0700 personal-data-collector personal-data -"
+      "d ${dir}/query 0750 personal-data-query personal-data-query -"
+      "L+ ${dir}/query/raw - - - - ${dir}/raw"
+    ];
+
+    systemd.services.personal-data-query = {
+      description = "personal-data query server";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      environment = {
+        RAW_LOCAL = "1";
+        RAW_ROOT = "${dir}/query";
+        LAKE_CATALOG = "${dir}/query/lake.sqlite";
+        LAKE_DATA = "${dir}/query/lake/";
+        QUERY_LOG_PREFIX = "${dir}/query/logs/queries/";
+        PASSKEYS_PATH = "${dir}/query/passkeys.json";
+        PUBLIC_HOSTS = lib.concatStringsSep "," cfg.query.hosts;
+        IDLE_SECONDS = "0";
+        HOST = "127.0.0.1";
+        PORT = toString cfg.query.port;
+        HOME = "${dir}/query";
+        RELEASE = release;
+        MALLOC_ARENA_MAX = "2";
+        # As on Fly; see duckdb/fly.toml for why.
+        DUCKDB_MEMORY_LIMIT = "1GB";
+        DUCKDB_THREADS = "2";
+        DUCKDB_BUILD_MEMORY_LIMIT = "512MB";
+        DUCKDB_BUILD_THREADS = "1";
+        DUCKDB_COMPACT_MEMORY_LIMIT = "512MB";
+        COMPACT_HOUR_UTC = "20";
+        SENTRY_AGENT_HINTS = "0";
+      }
+      // cfg.query.settings;
+      serviceConfig = hardening // {
+        ExecStart = lib.getExe query;
+        EnvironmentFile = lib.optional (cfg.query.environmentFile != null) cfg.query.environmentFile;
+        User = "personal-data-query";
+        Group = "personal-data-query";
+        SupplementaryGroups = [ "personal-data" ];
+        WorkingDirectory = "${dir}/query";
+        ReadWritePaths = [ "${dir}/query" ];
+        # The build peaks at about 0.85 GB, the server at 0.2 GB and one big query at 1 GB.
+        MemoryHigh = "1800M";
+        MemoryMax = "2100M";
+        CPUWeight = 50;
+        TimeoutStopSec = "2min";
+      };
+    };
+
+    systemd.services.personal-data-collector = lib.mkIf cfg.collector.enable {
+      description = "personal-data collector";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network-online.target"
+        "personal-data-query.service"
+      ];
+      wants = [ "network-online.target" ];
+      environment = {
+        RAW_ROOT = dir;
+        STATE_PATH = "${dir}/collector/state.json";
+        LISTEN = "127.0.0.1:${toString cfg.collector.port}";
+        PUBLIC_URL = "https://${cfg.collector.host}";
+        RELEASE = release;
+        RUST_LOG = "info";
+        # As on Fly; see collector/fly.toml.
+        GITHUB_REPO = "knyghty/personal-data";
+        GITHUB_BRANCH = "main";
+        GITHUB_USER = "knyghty";
+        HA_BACKFILL_DAYS = "10";
+        HA_STATS_BACKFILL_DAYS = "365";
+        LASTFM_USER = "knyghty";
+        LISTENBRAINZ_USER = "wynn373";
+        IBKR_FLEX_QUERY_ID = "1733199";
+      }
+      // cfg.collector.settings;
+      serviceConfig = hardening // {
+        ExecStart = lib.getExe collector;
+        EnvironmentFile = lib.optional (
+          cfg.collector.environmentFile != null
+        ) cfg.collector.environmentFile;
+        User = "personal-data-collector";
+        Group = "personal-data";
+        ReadWritePaths = [
+          "${dir}/raw"
+          "${dir}/incoming"
+          "${dir}/collector"
+        ];
+        MemoryMax = "400M";
+        # A run in progress finishes its uploads first.
+        TimeoutStopSec = "5min";
+      };
+    };
+
+    # Until the cutover the bucket is the source of truth: copy what is new, as the collector would write it here.
+    systemd.services.personal-data-import = lib.mkIf cfg.import.enable {
+      description = "Copy personal-data's raw files from the Tigris bucket";
+      after = [
+        "network-online.target"
+        "personal-data-query.service"
+      ];
+      wants = [ "network-online.target" ];
+      environment = {
+        STATE_DIR = dir;
+        QUERY_PORT = toString cfg.query.port;
+      };
+      script = ''
+        ${lib.getExe importScript}
+        chown -R personal-data-collector:personal-data ${dir}/raw
+        chown -R personal-data-query:personal-data-query ${dir}/query/logs
+      '';
+      serviceConfig = {
+        Type = "oneshot";
+        EnvironmentFile = lib.filter (file: file != null) [
+          cfg.import.environmentFile
+          cfg.query.environmentFile
+        ];
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        MemoryMax = "512M";
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ dir ];
+        NoNewPrivileges = true;
+      };
+    };
+    systemd.timers.personal-data-import = lib.mkIf cfg.import.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitInactiveSec = "15min";
+      };
+    };
+
+    # What Fly's scheduled machine did: start the hourly run, at :23.
+    systemd.services.personal-data-hourly = lib.mkIf cfg.collector.enable {
+      description = "personal-data hourly run";
+      after = [ "personal-data-collector.service" ];
+      requires = [ "personal-data-collector.service" ];
+      path = [ pkgs.curl ];
+      script = ''
+        curl -fsS --max-time 3000 -X POST -H "Authorization: Bearer $ADMIN_SECRET" \
+          http://127.0.0.1:${toString cfg.collector.port}/admin/run
+      '';
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        DynamicUser = true;
+        EnvironmentFile = lib.optional (
+          cfg.collector.environmentFile != null
+        ) cfg.collector.environmentFile;
+        Restart = "no";
+      };
+    };
+    systemd.timers.personal-data-hourly = lib.mkIf cfg.collector.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig.OnCalendar = "*:23";
+    };
+
+    services.caddy = {
+      enable = true;
+      virtualHosts = {
+        ${lib.concatStringsSep ", " cfg.query.hosts}.extraConfig = ''
+          reverse_proxy 127.0.0.1:${toString cfg.query.port}
+        '';
+      }
+      // lib.optionalAttrs cfg.collector.enable {
+        ${cfg.collector.host}.extraConfig = ''
+          reverse_proxy 127.0.0.1:${toString cfg.collector.port}
+        '';
+      };
+    };
+
+    networking.firewall.allowedTCPPorts = [
+      80
+      443
+    ];
+  };
+}
