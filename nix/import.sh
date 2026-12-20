@@ -1,5 +1,5 @@
 # Copy the Tigris bucket's raw/ and query log to this host until the collector moves here: rclone fetches what is new
-# into import/, then each new .json.gz becomes raw/<path>.json.zst and any other .gz is unzipped, the way the
+# into import/, then each new or changed .json.gz becomes raw/<path>.json.zst and any other .gz is unzipped, the way the
 # collector writes them here. Then the query server is asked to build. Safe to run again: it only adds.
 : "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}" "${AWS_ENDPOINT_URL_S3:?}" "${BUCKET_NAME:?}" "${MCP_TOKEN:?}"
 dir=$STATE_DIR
@@ -28,13 +28,16 @@ convert() {
     *.gz) target=$dir/${key%.gz} ;;
     *) target=$dir/$key ;;
   esac
-  [ -e "$target" ] && return 0
+  # The copy keeps the bucket file's mtime, so a file the collector wrote again under the same name, which comes
+  # with a new mtime, is converted again.
+  [ -e "$target" ] && [ "$(stat -c %Y "$source")" = "$(stat -c %Y "$target")" ] && return 0
   temporary=$dir/incoming/import-$$-$RANDOM
   case $key in
     *.json.gz) gzip -dc "$source" | zstd -19 -q -o "$temporary" ;;
     *.gz) gzip -dc "$source" > "$temporary" ;;
     *) cp "$source" "$temporary" ;;
   esac
+  touch -r "$source" "$temporary"
   mkdir -p "$(dirname "$target")"
   mv "$temporary" "$target"
 }

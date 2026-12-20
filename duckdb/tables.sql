@@ -1139,7 +1139,7 @@ WITH p AS (
   WHERE "Event Type" = 'PLAY_END' AND "Song Name" IS NOT NULL
 ), lib AS (
   SELECT "Title" AS track, "Album" AS album, any_value("Artist") AS artist
-  FROM read_json(getvariable('ams') || '/Apple Music Activity/Apple Music Library Tracks.json')
+  FROM read_json(getvariable('ams') || '/Apple Music Activity/Apple Music Library Tracks.json*')
   GROUP BY ALL
 ), history AS (
   SELECT "Track Description" AS description
@@ -1229,7 +1229,7 @@ CREATE OR REPLACE TABLE apple_music_library AS
 SELECT "Title" AS track, "Artist" AS artist, "Album" AS album, "Genre" AS genre, "Track Year" AS year,
        "Date Added To Library" AS added_at, "Last Played Date" AS last_played, "Track Play Count" AS plays,
        "Skip Count" AS skips, "Favorite Status - Track" AS favourite
-FROM read_json(getvariable('ams') || '/Apple Music Activity/Apple Music Library Tracks.json');
+FROM read_json(getvariable('ams') || '/Apple Music Activity/Apple Music Library Tracks.json*');
 
 CREATE OR REPLACE TABLE apple_music_favourite AS
 SELECT "Last Modified" AS ts, "Favorite Type" AS type, "Item Description" AS item, "Preference" AS preference
@@ -1238,7 +1238,7 @@ FROM read_csv(getvariable('ams') || '/Apple Music Activity/Apple Music - Favorit
 CREATE OR REPLACE TABLE apple_game_achievement AS
 SELECT strptime(a.last_update_utc, '%m/%d/%Y %H:%M:%S') AS ts, g.game_name AS game, trim(a.achievements_title) AS achievement,
        a.percentage_complete AS percent
-FROM (SELECT unnest(game_state) AS g FROM read_json(getvariable('ams') || '/Game Center/Game Center Data.json')),
+FROM (SELECT unnest(game_state) AS g FROM read_json(getvariable('ams') || '/Game Center/Game Center Data.json*')),
      unnest(g.achievements) AS t(a);
 
 CREATE OR REPLACE TABLE apple_testflight_session AS
