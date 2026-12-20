@@ -484,26 +484,31 @@ SELECT w.id, filename, w.name,
        w.activities[1].metrics.heartRateMaximum.qty AS hr_max, w.isIndoor AS indoor, w.source.name AS source
 FROM w;
 
--- Drop the workout JSON before unnesting the route: a lateral unnest copies the whole workout into every point.
+-- Only each workout's id and route, typed, with read_text and json_transform: read_json with the workouts as JSON
+-- held its 128 MB read buffers and every route as text besides, and ran out of memory at 512 MB.
+-- Unnest in the select list: a lateral unnest copies the whole workout into every point.
 -- incremental: raw/apple_health/personal-data-sync-workouts/**/*.json
 CREATE OR REPLACE TABLE staging.apple_workout_route AS
 WITH w AS (
-  SELECT w->>'id' AS workout_id, filename, from_json(w->'route', '["JSON"]') AS route
-  FROM read_json($files, columns = {data: 'STRUCT(workouts JSON[])'}, filename = true, maximum_object_size = 67108864),
-       unnest(data.workouts) AS t(w)
+  SELECT filename, unnest(json_transform(content, '{"data": {"workouts": [{"id": "VARCHAR", "route": [{
+    "timestamp": "VARCHAR", "latitude": "DOUBLE", "longitude": "DOUBLE", "altitude": "DOUBLE", "speed": "DOUBLE",
+    "course": "DOUBLE", "horizontalAccuracy": "DOUBLE"}]}]}}').data.workouts) AS w
+  FROM read_text($files)
 ), r AS (
-  SELECT workout_id, filename, unnest(route) AS r FROM w
+  SELECT w.id AS workout_id, filename, unnest(w.route) AS r FROM w
 )
-SELECT workout_id, filename, strptime(r->>'timestamp', '%Y-%m-%d %H:%M:%S %z') AS ts,
-       (r->>'latitude')::DOUBLE AS lat, (r->>'longitude')::DOUBLE AS lon, (r->>'altitude')::DOUBLE AS altitude_m,
-       (r->>'speed')::DOUBLE AS speed_ms, (r->>'course')::DOUBLE AS course_deg, (r->>'horizontalAccuracy')::DOUBLE AS accuracy_m
+SELECT workout_id, filename, strptime(r.timestamp, '%Y-%m-%d %H:%M:%S %z') AS ts,
+       r.latitude AS lat, r.longitude AS lon, r.altitude AS altitude_m,
+       r.speed AS speed_ms, r.course AS course_deg, r.horizontalAccuracy AS accuracy_m
 FROM r;
 
 -- Health Auto Export buckets food per minute from the time of the export, so two exports of a meal disagree
 -- on its timestamp. The nutrition automation always sends whole days: for its metrics on a day it covers,
 -- keep only its newest file of that day.
--- The newest file's value per name, time and source: an aggregate rather than a window over all 9 million rows,
--- which held 2 GB in memory; an aggregate can spill to disk.
+-- The newest file's value per name, time and source, as the first row of each key in one sort of every row, which
+-- spills to disk and so fits any memory limit. A window partitioned by the key, or arg_max of a struct or by the file
+-- name, holds its state for every key in memory at once: 2 GB at 9 million rows, and apple_heart_rate ran out of the
+-- build's 1 GB that way from 2026-12-10.
 CREATE OR REPLACE TABLE apple_sample AS
 WITH s AS (
   SELECT *, left(date, 10) AS day, filename LIKE '%/personal-data-sync-nutrition/%' AS whole_day
@@ -511,23 +516,17 @@ WITH s AS (
   WHERE name NOT IN ('heart_rate', 'sleep_analysis', 'blood_pressure')
 ),
 newest AS (SELECT day, max(filename) AS file FROM s WHERE whole_day GROUP BY day)
-SELECT name, r.units, strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, r.qty, source
-FROM (
-  SELECT name, date, source, arg_max({'units': units, 'qty': qty}, filename) AS r
-  FROM s LEFT JOIN newest USING (day)
-  WHERE newest.file IS NULL OR s.filename = newest.file OR name NOT IN (SELECT name FROM s WHERE whole_day)
-  GROUP BY name, date, source
-);
+SELECT name, units, strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, qty, source
+FROM s LEFT JOIN newest USING (day)
+WHERE newest.file IS NULL OR s.filename = newest.file OR name NOT IN (SELECT name FROM s WHERE whole_day)
+QUALIFY (name, date, source) IS DISTINCT FROM lag((name, date, source)) OVER (ORDER BY name, date, source, filename DESC);
 
--- The newest file's reading per time. An aggregate rather than a window, so it can spill to disk.
+-- The newest file's reading per time, by one sort like apple_sample.
 CREATE OR REPLACE TABLE apple_heart_rate AS
-SELECT strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, r.avg, r.min, r.max, r.source
-FROM (
-  SELECT date, arg_max({'avg': avg, 'min': min, 'max': max, 'source': source}, filename) AS r
-  FROM staging.apple_metric
-  WHERE name = 'heart_rate'
-  GROUP BY date
-);
+SELECT strptime(date, '%Y-%m-%d %H:%M:%S %z') AS ts, avg, min, max, source
+FROM staging.apple_metric
+WHERE name = 'heart_rate'
+QUALIFY date IS DISTINCT FROM lag(date) OVER (ORDER BY date, filename DESC);
 
 CREATE OR REPLACE TABLE apple_sleep_night AS
 SELECT strptime(sleep_start, '%Y-%m-%d %H:%M:%S %z') AS sleep_start, strptime(sleep_end, '%Y-%m-%d %H:%M:%S %z') AS sleep_end,
@@ -1726,14 +1725,15 @@ WHERE w.video_id IS NOT NULL;
 -- Measured station weather, validated, about two days behind. Values come in tenths (0.1 °C, 0.1 m/s, 0.1 mm,
 -- 0.1 h, 0.1 hPa); -1 for rain or sunshine means less than 0.05. The newest copy of each hour or day wins.
 -- Typed columns rather than JSON: generic JSON for a few hundred thousand hours runs the build out of memory.
+-- read_text and json_transform rather than read_json, which holds a read buffer per file and ran out of 512 MB.
 CREATE OR REPLACE TABLE knmi_hourly AS
 -- The alias is k: names ignore case, so r would clash with the field R.
 WITH hours AS (
-  SELECT unnest(response) AS k, filename
-  FROM read_json('raw/knmi/hourly/**/*.json', filename = true,
-                 columns = {response: 'STRUCT(station_code INT, date VARCHAR, hour INT, DD INT, FH INT, FF INT, FX INT,
-                                              T INT, T10N INT, TD INT, SQ INT, Q INT, DR INT, RH INT, P INT, VV INT,
-                                              N INT, U INT, WW INT, IX INT, M INT, R INT, S INT, O INT, Y INT)[]'})
+  SELECT unnest(json_transform(content, '{"response": [{"station_code": "INT", "date": "VARCHAR", "hour": "INT",
+           "DD": "INT", "FH": "INT", "FF": "INT", "FX": "INT", "T": "INT", "T10N": "INT", "TD": "INT", "SQ": "INT",
+           "Q": "INT", "DR": "INT", "RH": "INT", "P": "INT", "VV": "INT", "N": "INT", "U": "INT", "WW": "INT",
+           "IX": "INT", "M": "INT", "R": "INT", "S": "INT", "O": "INT", "Y": "INT"}]}').response) AS k, filename
+  FROM read_text('raw/knmi/hourly/**/*.json')
 )
 SELECT DISTINCT ON (station, ts)
        k.station_code AS station,
