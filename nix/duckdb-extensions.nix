@@ -15,14 +15,14 @@ let
     .${stdenv.hostPlatform.system};
   hashes = {
     linux_amd64 = {
-      ducklake = lib.fakeHash;
-      sqlite_scanner = lib.fakeHash;
-      excel = lib.fakeHash;
+      ducklake = "sha256-ONoJxqiUn/Qf3XEdZ31dh38k2T/KXTPhVZDwRqhtEhQ=";
+      sqlite_scanner = "sha256-7ceeKSsGkYf53JW/pzX75Xhxjgsd9x1PnOLKZxtt1Rs=";
+      excel = "sha256-eiV8SLlxQVrB5qQp3R/vMfWipggM4h8geqSUanU8sPM=";
     };
     linux_arm64 = {
-      ducklake = lib.fakeHash;
-      sqlite_scanner = lib.fakeHash;
-      excel = lib.fakeHash;
+      ducklake = "sha256-KtwirUOQRLoRrJamZSn4rlCRsmAbCiRu6vKfuj2uREI=";
+      sqlite_scanner = "sha256-9q/evsRJUhxorcFwGdVckxefoKS38NZVtTyqEjZu8P4=";
+      excel = "sha256-eBL/bh1zrFL7vFGI0DncTOssRJCUZtZAXFq7KCoX8LI=";
     };
   };
   fetch =
