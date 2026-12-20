@@ -12,9 +12,9 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed."
         type: choice
-        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest]
+        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures]
       arg:
         description: Argument of memory, vm, rollback or memtest
         required: false
@@ -102,5 +102,18 @@ jobs:
               code=$(base64 -w0 .github/scripts/memtest.py)
               flyctl ssh console -a "$app" -C "env $ARG python -c \"import base64; exec(base64.b64decode('$code'))\""
               kill %1
+              ;;
+            merge)
+              [ "$APP_NAME" = query-server ] || { echo "merge is for query-server"; exit 1; }
+              while true; do curl -fsS -o /dev/null "https://$app.fly.dev/health" || true; sleep 10; done &
+              sleep 20
+              code=$(base64 -w0 .github/scripts/merge_now.py)
+              flyctl ssh console -a "$app" -C "python -c \"import base64; exec(base64.b64decode('$code'))\""
+              kill %1
+              ;;
+            failures)
+              [ "$APP_NAME" = query-server ] || { echo "failures is for query-server"; exit 1; }
+              code=$(base64 -w0 .github/scripts/failures.py)
+              flyctl ssh console -a "$app" -C "python -c \"import base64; exec(base64.b64decode('$code'))\""
               ;;
           esac
