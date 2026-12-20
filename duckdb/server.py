@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.1.1", "pytz==2026.5", "sentry-sdk==2.77.0", "uvicorn==0.37.0", "webauthn==3.0.1"]
+# dependencies = ["duckdb==1.5.6", "httpx==0.28.1", "mcp==2.3.0", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.21.4", "pytz==2026.5", "sentry-sdk==2.77.0", "uvicorn==0.37.0", "webauthn==3.0.1"]
 # ///
 """Serve the DuckLake tables as a remote MCP server and update them as raw files arrive.
 
