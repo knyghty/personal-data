@@ -54,9 +54,11 @@ fn main() -> Result<()> {
     let runtime = tri!(Builder::new_multi_thread().enable_all().build());
     let served = runtime.block_on(async {
         let app = Arc::new(tri!(Env::from(env::vars()).app()));
-        let listener = tri!(TcpListener::bind("0.0.0.0:8080").await);
+        // LISTEN, such as 127.0.0.1:8081 behind a reverse proxy; Fly's default otherwise.
+        let address = env::var("LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
+        let listener = tri!(TcpListener::bind(&address).await);
         let mut terminate = tri!(signal(SignalKind::terminate()));
-        info!("listening on 8080");
+        info!("listening on {address}");
         tri!(
             axum::serve(listener, Arc::clone(&app).router())
                 .with_graceful_shutdown(async move {

@@ -1,0 +1,50 @@
+name: nix
+
+# Builds the collector and query server packages and runs the NixOS module's VM test, the way scriptorium gets them.
+on:
+  pull_request:
+    paths: ["flake.*", "nix/**", "collector/**", "duckdb/**", ".github/workflows/nix.yml"]
+  push:
+    branches: [main]
+    paths: ["flake.*", "nix/**", "collector/**", "duckdb/**", ".github/workflows/nix.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flake-check:
+    name: nix flake check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enable KVM
+        if: runner.arch == 'X64'
+        env:
+          RULE: KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"
+        run: |
+          echo "$RULE" | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@v31
+      # The hashes nix/duckdb-extensions.nix needs, for when DuckDB's version changes.
+      - name: DuckDB extension hashes
+        run: |
+          version=$(sed -n 's/.*version = "\(v[0-9.]*\)".*/\1/p' nix/duckdb-extensions.nix)
+          for platform in linux_amd64 linux_arm64; do
+            for name in ducklake sqlite_scanner excel; do
+              hash=$(nix store prefetch-file --json "https://extensions.duckdb.org/$version/$platform/$name.duckdb_extension.gz" | jq -r .hash)
+              echo "$platform $name $hash"
+            done
+          done
+      - run: nix flake check --print-build-logs

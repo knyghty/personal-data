@@ -182,6 +182,9 @@ def xlsx_pages(path: str) -> list[str]:
 
 def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
+    # Extensions from a read-only directory, as the Nix package ships them, instead of downloading them.
+    if directory := os.environ.get("DUCKDB_EXTENSION_DIRECTORY"):
+        con.execute(f"SET extension_directory = '{directory}'")
     # DuckDB needs numpy to call a Python function from SQL.
     for function in (pdf_pages, xlsx_pages):
         con.create_function(
