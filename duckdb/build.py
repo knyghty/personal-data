@@ -46,6 +46,7 @@ BATCH_BYTES = 64 << 20
 # that hour on each day, so the day's largest use of memory comes at a known time.
 COMPACT_MEMORY_LIMIT = os.environ.get("DUCKDB_COMPACT_MEMORY_LIMIT")
 COMPACT_HOUR = os.environ.get("COMPACT_HOUR_UTC")
+COMPACT_MAX_FILE_SIZE = os.environ.get("COMPACT_MAX_FILE_SIZE")  # bytes
 # A statement that holds at least this much memory is printed with its peak, however quick it was.
 PRINT_PEAK_MB = int(os.environ.get("BUILD_PRINT_PEAK_MB", "300"))
 MARKER = re.compile(r"^-- incremental: (.+)$", re.M)
@@ -463,17 +464,36 @@ def compact(con: duckdb.DuckDBPyConnection, state: State) -> str | None:
     if not merge_due(float(last[1]) if last else None, time.time()):
         return None
     limit = con.execute("SELECT current_setting('memory_limit')").fetchall()[0][0]
+    tables = con.execute(
+        "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY ALL"
+    ).fetchall()
+    # Files this large already are left alone: merging them into files of DuckLake's target size (512 MB) only
+    # rewrites data that is fine as it is, and holds the most memory of anything in the build.
+    size = f", max_file_size => {int(COMPACT_MAX_FILE_SIZE)}" if COMPACT_MAX_FILE_SIZE else ""
+    errors = []
     try:
         if COMPACT_MEMORY_LIMIT:
             con.execute(f"SET memory_limit = '{COMPACT_MEMORY_LIMIT}'")
-        con.execute("CALL ducklake_merge_adjacent_files('lake')")
+        # A table at a time, so one that fails does not keep the others from merging, and its peak is its own.
+        for schema, table in tables:
+            started = time.monotonic()
+            telemetry.reset_peak()
+            try:
+                con.execute(f"CALL ducklake_merge_adjacent_files('lake', '{table}', schema => '{schema}'{size})")
+            except duckdb.Error as e:
+                errors.append(f"{schema}.{table}: {str(e).splitlines()[0]}")
+            took, table_peak = time.monotonic() - started, telemetry.peak_since_reset_mb()
+            if took > 5 or table_peak >= PRINT_PEAK_MB:
+                print(f"  {took:.0f}s, peak {table_peak} MB: merge {schema}.{table}", file=sys.stderr, flush=True)
         # A build killed before its commit leaves files that no snapshot lists. Only one build runs at a time.
         con.execute("CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL 1 DAY)")
     except duckdb.Error as e:
-        # Not recorded as done, so the next build tries again.
-        return f"compact: {str(e).splitlines()[0]}"
+        errors.append(str(e).splitlines()[0])
     finally:
         con.execute(f"SET memory_limit = '{limit}'")
+    if errors:
+        # Not recorded as done, so the next build tries again.
+        return f"compact: {'; '.join(errors)}"
     state.set("compacted", "", str(time.time()))
     return None
 
