@@ -11,6 +11,18 @@ let
   inherit (self.packages.${system}) collector query;
   release = self.shortRev or self.dirtyShortRev or "unknown";
   dir = cfg.stateDir;
+  importScript = pkgs.writeShellApplication {
+    name = "personal-data-import";
+    runtimeInputs = with pkgs; [
+      rclone
+      gzip
+      zstd
+      findutils
+      coreutils
+      curl
+    ];
+    text = builtins.readFile ./import.sh;
+  };
 
   hardening = {
     NoNewPrivileges = true;
@@ -77,6 +89,11 @@ in
       };
       environmentFile = secretFile "query server's MCP_TOKEN, GITHUB_TOKEN, SESSION_SECRET and SENTRY_DSN";
       inherit settings;
+    };
+
+    import = {
+      enable = lib.mkEnableOption "copying the Tigris bucket's raw files here every 15 minutes, until the cutover";
+      environmentFile = secretFile "bucket's (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, BUCKET_NAME)";
     };
 
     collector = {
@@ -205,6 +222,47 @@ in
         MemoryMax = "400M";
         # A run in progress finishes its uploads first.
         TimeoutStopSec = "5min";
+      };
+    };
+
+    # Until the cutover the bucket is the source of truth: copy what is new, as the collector would write it here.
+    systemd.services.personal-data-import = lib.mkIf cfg.import.enable {
+      description = "Copy personal-data's raw files from the Tigris bucket";
+      after = [
+        "network-online.target"
+        "personal-data-query.service"
+      ];
+      wants = [ "network-online.target" ];
+      environment = {
+        STATE_DIR = dir;
+        QUERY_PORT = toString cfg.query.port;
+      };
+      script = ''
+        ${lib.getExe importScript}
+        chown -R personal-data-collector:personal-data ${dir}/raw
+        chown -R personal-data-query:personal-data-query ${dir}/query/logs
+      '';
+      serviceConfig = {
+        Type = "oneshot";
+        EnvironmentFile = lib.filter (file: file != null) [
+          cfg.import.environmentFile
+          cfg.query.environmentFile
+        ];
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        MemoryMax = "512M";
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ dir ];
+        NoNewPrivileges = true;
+      };
+    };
+    systemd.timers.personal-data-import = lib.mkIf cfg.import.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitInactiveSec = "15min";
       };
     };
 
