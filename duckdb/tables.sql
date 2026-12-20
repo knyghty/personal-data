@@ -5,12 +5,12 @@
 SET preserve_insertion_order = false;
 
 -- Each raw JSON file whole, as text: read_text for files that may be compressed (.json.zst, .json.gz) as well as plain.
--- A table reads `content` with json_transform and only the fields it needs, one file at a time. The reader holds two
--- buffers of maximum_object_size: 64 MB is above the largest file (Withings intraday, about 40 MB) and keeps them at
--- 128 MB; 256 MB ran out of memory at the 512 MB build limit.
+-- A table reads `content` with json_transform and only the fields it needs, one file at a time. The reader's buffers
+-- grow with maximum_object_size: 32 MB is above the largest raw file (21 MB, a Google export, 2026-12-20); 256 MB ran
+-- out of memory at the 512 MB build limit.
 CREATE OR REPLACE MACRO read_raw(files) AS TABLE
 SELECT filename, json AS content
-FROM read_json_objects(files, filename = true, format = 'unstructured', maximum_object_size = 67108864);
+FROM read_json_objects(files, filename = true, format = 'unstructured', maximum_object_size = 33554432);
 
 -- build.py sets the variables: the memory (process RSS) of the build before this one and of the last daily merge of
 -- small files at their peak.
@@ -1514,7 +1514,7 @@ FROM read_json($files,
                columns = {sent_at: 'TIMESTAMPTZ', host: 'VARCHAR', devices: 'JSON[]', mac_usage: 'JSON[]', focus: 'JSON[]',
                           claude: 'JSON[]', media: 'JSON[]', browser: 'JSON[]', photos: 'JSON[]', photo_labels: 'JSON[]',
                           podcasts: 'JSON[]', shell: 'JSON[]', obsidian: 'JSON[]', flights: 'JSON[]'},
-               filename = true, maximum_object_size = 67108864);
+               filename = true, maximum_object_size = 33554432);
 
 -- Biome has no names for most synced devices, so they are named here from what each one ran. The returned Watch's
 -- activity ends on 2026-09-25 at 14:49 and the current one's starts at 15:22.

@@ -86,14 +86,25 @@ def key_of(text: str) -> str:
     return digest(EPOCH + text)
 
 
+# Raw JSON shrinks about 11 times in zstd or gzip (9.15 GB to 0.6 to 0.86 GB, measured 2026-12-19); a batch counts a
+# compressed file at 15 times its size, so it holds about as much JSON as a batch of plain files.
+COMPRESSED = 15
+
+
+def unpacked_size(f: str) -> int:
+    """About how many bytes of JSON `f` holds: its size, or more for a compressed file."""
+    size = os.path.getsize(f)
+    return size * COMPRESSED if f.endswith((".zst", ".gz")) else size
+
+
 def batches(files: list[str]):
     batch, size = [], 0
     for f in files:
-        if batch and size + os.path.getsize(f) > BATCH_BYTES:
+        if batch and size + unpacked_size(f) > BATCH_BYTES:
             yield batch
             batch, size = [], 0
         batch.append(f)
-        size += os.path.getsize(f)
+        size += unpacked_size(f)
     if batch:
         yield batch
 
