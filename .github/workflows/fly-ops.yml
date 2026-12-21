@@ -157,7 +157,7 @@ jobs:
             forward)
               [ "$APP_NAME" = collector ] || { echo "forward is for collector"; exit 1; }
               curl -fsS --max-time 20 https://collector.carrick.eu/health || { echo "collector.carrick.eu does not answer"; exit 1; }
-              flyctl deploy fly/forwarder -a "$app" -c fly/forwarder/fly.toml --ha=false --wait-timeout 300
+              (cd fly/forwarder && flyctl deploy -a "$app" -c fly.toml --ha=false --wait-timeout 300)
               sleep 10
               curl -fsS --max-time 60 "https://$app.fly.dev/health"
               ;;
