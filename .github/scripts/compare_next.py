@@ -58,23 +58,23 @@ def main() -> None:
     print(f"next failures: {len(status.get('failures', []))}")
     for line in status.get("failures", []):
         print(f"  {line.split(':')[0]}")
+    # Table stats overcount on a lake whose small files were merged, so a table whose stats differ is counted exactly.
     live, nxt = counts(LIVE), counts(NEXT)
+    detail = bool(os.environ.get("DETAIL"))
     same = 0
     for name in sorted(live.keys() | nxt.keys()):
         a, b = live.get(name), nxt.get(name)
+        if a != b and a is not None and b is not None and name != "staging._ingested":
+            a, b = scalar(LIVE, f"SELECT count(*) FROM {name}"), scalar(NEXT, f"SELECT count(*) FROM {name}")
         if a == b:
             same += 1
-        else:
-            print(f"differs: {name}: live {a}, next {b}")
+            continue
+        line = f"differs: {name}: live {a}, next {b}"
+        if detail and isinstance(b, int) and b < 3_000_000:
+            line += f", next distinct {scalar(NEXT, f'SELECT count(*) FROM (SELECT DISTINCT * FROM {name})')}"
+        print(line)
     print(f"{same} of {len(live)} live tables hold as many rows on next")
-    if os.environ.get("DETAIL"):
-        differing = [n for n in sorted(live.keys() & nxt.keys()) if live[n] != nxt[n] and not n.startswith("staging._")]
-        for name in differing:
-            exact = {b: scalar(b, f"SELECT count(*) FROM {name}") for b in (LIVE, NEXT)}
-            line = f"exact {name}: live {exact[LIVE]}, next {exact[NEXT]}"
-            if live[name] < 3_000_000:
-                line += f", next distinct {scalar(NEXT, f'SELECT count(*) FROM (SELECT DISTINCT * FROM {name})')}"
-            print(line)
+    if detail:
         a, b = ingested(LIVE), ingested(NEXT)
         for tbl in sorted(a.keys() | b.keys()):
             if a.get(tbl) != b.get(tbl):
