@@ -5,17 +5,41 @@
 umask 077
 scratch=$(mktemp -d /var/tmp/personal-data-drill.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
+now=$(date -u +%Y%m%dT%H%M%SZ)
+out="$DIR/raw/backup/drill/$(date -u +%Y/%m/%d)"
+last_backup=$(date -u -d "@$(stat -c %Y /var/lib/personal-data-backup/last-success 2>/dev/null || echo 0)" +%FT%TZ)
+
+# Writes a result where the query server can read it.
+write() {
+  install -d -o personal-data-collector -g personal-data -m 750 "$DIR/raw/backup" "$DIR/raw/backup/drill" \
+    "$DIR/raw/backup/drill/$(date -u +%Y)" "$DIR/raw/backup/drill/$(date -u +%Y/%m)" "$out"
+  jq --arg last_backup "$last_backup" '. + {last_backup: $last_backup}' > "$out/$now.json"
+  chown personal-data-collector:personal-data "$out/$now.json"
+  chmod 640 "$out/$now.json"
+  cat "$out/$now.json"
+}
+
+# A failed step is reported too, with the last line of its error.
+step=start
+failed() {
+  jq -n --arg step "$step" --arg error "$(tail -n 1 "$scratch/err" 2>/dev/null | cut -c1-200)" \
+    '{ok: false, step: $step, error: $error}' | write
+}
+trap failed ERR
 today=$(date -u +%Y/%m/%d)
 # The newest day before today that has files: nothing is written to it any more.
 day=$(find "$DIR/raw" -mindepth 5 -maxdepth 5 -type d \
   | grep -oE '[0-9]{4}/[0-9]{2}/[0-9]{2}$' | sort -u | awk -v t="$today" '$0 < t' | tail -n 1)
 [ -n "$day" ] || day=$today
-snapshot=$(restic snapshots latest --json | jq -r '.[0] | "\(.short_id) \(.time)"')
+step=snapshots
+snapshot=$(restic snapshots latest --json 2>"$scratch/err" | jq -er '.[0] | "\(.short_id) \(.time)"')
 start=$(date +%s)
+step=restore
 restic restore latest --target "$scratch" \
   --include "$DIR/raw/*/*/$day" \
   --include "$DIR/collector/state.json" \
-  --include "$DIR/query/passkeys.json" >/dev/null
+  --include "$DIR/query/passkeys.json" >/dev/null 2>"$scratch/err"
+step=compare
 seconds=$(($(date +%s) - start))
 restored=0 missing=0 differ=0 bytes=0
 while IFS= read -r -d '' live; do
@@ -35,17 +59,11 @@ passkeys_ok=false
 [ ! -e "$DIR/query/passkeys.json" ] || [ -s "$scratch$DIR/query/passkeys.json" ] && passkeys_ok=true
 ok=false
 [ "$missing" -eq 0 ] && [ "$differ" -eq 0 ] && [ "$restored" -gt 0 ] && $state_ok && $passkeys_ok && ok=true
-now=$(date -u +%Y%m%dT%H%M%SZ)
-out="$DIR/raw/backup/drill/$(date -u +%Y/%m/%d)"
-install -d -o personal-data-collector -g personal-data -m 750 "$DIR/raw/backup" "$DIR/raw/backup/drill" \
-  "$DIR/raw/backup/drill/$(date -u +%Y)" "$DIR/raw/backup/drill/$(date -u +%Y/%m)" "$out"
 jq -n --arg snapshot "$snapshot" --arg day "$day" --argjson restored "$restored" --argjson missing "$missing" \
   --argjson differ "$differ" --argjson bytes "$bytes" --argjson seconds "$seconds" \
   --argjson state_ok "$state_ok" --argjson passkeys_ok "$passkeys_ok" --argjson ok "$ok" \
   '{ok: $ok, snapshot: $snapshot, day: $day, files_same: $restored, files_missing: $missing,
     files_differ: $differ, bytes: $bytes, restore_seconds: $seconds, state_ok: $state_ok, passkeys_ok: $passkeys_ok}' \
-  > "$out/$now.json"
-chown personal-data-collector:personal-data "$out/$now.json"
-chmod 640 "$out/$now.json"
-cat "$out/$now.json"
-$ok
+  | write
+trap - ERR
+[ "$ok" = true ]

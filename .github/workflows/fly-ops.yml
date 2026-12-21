@@ -175,11 +175,12 @@ jobs:
               fi
               ;;
             traffic)
-              # Counts only: the log's requests carry tokens in headers and queries, which never reach the job log.
+              # Counts only: the log's requests carry tokens in headers, queries and the query server's path (/<MCP_TOKEN>/),
+              # so only a plain lowercase first path segment is printed.
               flyctl logs -a "$app" --no-tail --json \
                 | jq -r 'select(.message | startswith("{")) | .message | fromjson? | select(.request.uri? and .request.uri != "/health")
                     | [(.ts | floor | todate | .[:13]), .request.method,
-                       (.request.uri | split("?")[0] | split("/")[1]),
+                       (.request.uri | split("?")[0] | split("/")[1] | if test("^[a-z][a-z-]{0,30}$") then . else "(token or id)" end),
                        ((.request.headers["User-Agent"] // ["-"])[0] | split("/")[0] | split(" ")[0])] | @tsv' \
                 | sort | uniq -c
               ;;
