@@ -1,4 +1,4 @@
-//! Check every hour that the query server can answer queries, keeps its tables fresh, and stops when idle.
+//! Check every hour that the query server can answer queries and keeps its tables fresh.
 //!
 //! Stores nothing. A failed check fails the run, so two in a row open a Sentry issue and start the fixer.
 
@@ -22,9 +22,6 @@ mod tests;
 const STALE_AFTER: Duration = Duration::hours(3);
 /// Fail when one build runs this long; the server kills it after an hour.
 const BUILD_LIMIT: Duration = Duration::minutes(30);
-/// Fail when the machine has run this long without stopping. Idle, it stops after three minutes, and a build is
-/// killed after an hour, so hours of uptime mean something keeps it awake and costs money.
-const UP_LIMIT: Duration = Duration::hours(3);
 /// How long the server may take to answer, a cold start included.
 const TIMEOUT: Wait = Wait::from_secs(90);
 
@@ -33,25 +30,13 @@ const TIMEOUT: Wait = Wait::from_secs(90);
 struct Status {
     /// Seconds the running build has taken, if one runs.
     building_seconds: Option<i64>,
-    /// Whether a build runs or is queued.
-    #[serde(default)]
-    busy: bool,
     /// `ok`, or why a query could not read the catalog.
     catalog: String,
     /// The statements the last finished build failed, as `<table>: <error>`.
     #[serde(default)]
     failures: Vec<String>,
-    /// Seconds since the request that last counted as activity.
-    #[serde(default)]
-    idle_seconds: i64,
-    /// The request that last counted as activity, as method and path.
-    #[serde(default)]
-    last_request: String,
     /// When a build last succeeded, if ever since the volume was made.
     last_success: Option<DateTime<Utc>>,
-    /// Seconds the server process has run, which is how long the machine has been up.
-    #[serde(default)]
-    up_seconds: i64,
 }
 
 /// The query server's health.
@@ -63,8 +48,8 @@ impl Source for QueryServer {
         Ok(())
     }
 
-    /// Fail on an unreachable server, an unreadable catalog, a build that runs too long, no recent good build, or a
-    /// machine that has not stopped for hours.
+    /// Fail on an unreachable server, an unreadable catalog, a build that runs too long, or no recent good build.
+    /// The server stays up on scriptorium, so its uptime is not checked.
     async fn hourly(&self, app: &App) -> Result<()> {
         let Some(url) = app.cfg.query_status_url.as_deref() else {
             return Ok(());
@@ -88,16 +73,6 @@ impl Source for QueryServer {
         let building = Duration::seconds(status.building_seconds.unwrap_or(0));
         if building > BUILD_LIMIT {
             bail!("a build has run for {} minutes", building.num_minutes());
-        }
-        let up = Duration::seconds(status.up_seconds);
-        if up > UP_LIMIT {
-            bail!(
-                "the machine has been up for {} hours without stopping; last activity {} {}s ago, busy={}",
-                up.num_hours(),
-                status.last_request,
-                status.idle_seconds,
-                status.busy
-            );
         }
         let failing = if status.failures.is_empty() {
             String::new()

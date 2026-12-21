@@ -106,26 +106,17 @@ async fn a_long_build_fails() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_machine_up_for_hours_fails() -> Result<()> {
+async fn a_server_up_for_days_passes() -> Result<()> {
     let recent = Utc::now().to_rfc3339();
     let got = error(
         StatusCode::OK,
         json!({
-            "catalog": "ok", "last_success": recent, "building_seconds": null, "up_seconds": 4 * 3600_i64,
+            "catalog": "ok", "last_success": recent, "building_seconds": null, "up_seconds": 30 * 86400_i64,
             "busy": false, "last_request": "POST /sql", "idle_seconds": 20_i64,
         }),
     )
     .await;
-    ensure!(
-        got == "the machine has been up for 4 hours without stopping; last activity POST /sql 20s ago, busy=false",
-        "{got}"
-    );
-    let fresh = error(
-        StatusCode::OK,
-        json!({"catalog": "ok", "last_success": recent, "building_seconds": null, "up_seconds": 600_i64}),
-    )
-    .await;
-    ensure!(fresh == "passed", "{fresh}");
+    ensure!(got == "passed", "{got}");
     Ok(())
 }
 
