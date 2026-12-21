@@ -349,6 +349,8 @@ in
       # After the :50 backup, clear of the next hourly run.
       timerConfig = {
         OnCalendar = "*-*-* 23:05:00 UTC";
+        # And 20 minutes after each deploy that changes it.
+        OnActiveSec = "20min";
         Persistent = true;
       };
     };
