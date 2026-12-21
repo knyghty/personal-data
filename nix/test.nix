@@ -24,6 +24,14 @@ self: {
             AWS_ENDPOINT_URL_S3=http://unused
           ''}";
         };
+        # A local repository stands in for B2.
+        backup = {
+          enable = true;
+          environmentFile = "${pkgs.writeText "backup.env" ''
+            RESTIC_REPOSITORY=/srv/restic
+            RESTIC_PASSWORD=test-password
+          ''}";
+        };
         collector = {
           enable = true;
           environmentFile = "${pkgs.writeText "collector.env" ''
@@ -105,6 +113,18 @@ self: {
     machine.succeed("echo '{\"from\": \"later\"}' > /srv/bucket/cutover/state.json")
     machine.succeed("systemctl start personal-data-import.service")
     machine.fail("grep -q later /var/lib/personal-data/collector/state.json")
+
+    # The backup holds raw/ and the collector's state, and a restore gives them back.
+    machine.succeed("systemctl start restic-backups-personal-data.service")
+    machine.succeed("test -e /var/lib/personal-data-backup/last-success")
+    machine.succeed("restic-personal-data snapshots | grep -q personal-data")
+    machine.succeed(
+        "restic-personal-data restore latest --target /tmp/restore"
+        f" && cmp {zst} /tmp/restore{zst}"
+        " && cmp /var/lib/personal-data/collector/state.json /tmp/restore/var/lib/personal-data/collector/state.json"
+        " && cmp /var/lib/personal-data/query/passkeys.json /tmp/restore/var/lib/personal-data/query/passkeys.json"
+    )
+    machine.fail("test -e /tmp/restore/var/lib/personal-data/query/lake.sqlite")
 
     # Nothing listens beyond Caddy.
     for port in (8081, 8082):
