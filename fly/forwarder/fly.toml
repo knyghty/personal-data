@@ -7,6 +7,9 @@ kill_timeout = "300s"
 [build]
   dockerfile = "Dockerfile"
 
+[env]
+  UPSTREAM = "collector.carrick.eu"
+
 [http_service]
   internal_port = 8080
   force_https = true

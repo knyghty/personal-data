@@ -12,9 +12,9 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed. compare-next (query-server): the build status of the query server on scriptorium and every table whose row count differs from Fly's. Cutover to scriptorium, in this order (collector): stop-hourly destroys the scheduled machine that starts the hourly run; export-state copies the collector's state.json and the query server's passkeys.json to the bucket's cutover/, which the host's import installs; forward deploys fly/forwarder, which passes every request on to https://collector.carrick.eu."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed. compare-next (query-server): the build status of the query server on scriptorium and every table whose row count differs from Fly's. Cutover to scriptorium, in this order (collector): stop-hourly destroys the scheduled machine that starts the hourly run; export-state copies the collector's state.json and the query server's passkeys.json to the bucket's cutover/, which the host's import installs; forward deploys fly/forwarder, which passes every request on to https://collector.carrick.eu (collector) or https://data.carrick.eu (query-server)."
         type: choice
-        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures, compare-next, stop-hourly, export-state, forward]
+        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures, compare-next, stop-hourly, export-state, forward, last-run]
       arg:
         description: Argument of memory, vm, rollback or memtest
         required: false
@@ -39,6 +39,7 @@ jobs:
           ARG: ${{ inputs.arg }}
           COLLECTOR_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           QUERY_TOKEN: ${{ secrets.FLY_API_TOKEN_QUERY }}
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
         run: |
           set -euo pipefail
           if [ "$APP_NAME" = collector ]; then
@@ -155,11 +156,23 @@ jobs:
               rm -rf "$work"
               ;;
             forward)
-              [ "$APP_NAME" = collector ] || { echo "forward is for collector"; exit 1; }
-              curl -fsS --max-time 20 https://collector.carrick.eu/health || { echo "collector.carrick.eu does not answer"; exit 1; }
-              flyctl deploy -a "$app" -c fly/forwarder/fly.toml --ha=false --wait-timeout 300
+              # The app's own host on scriptorium must answer before its Fly app forwards there.
+              if [ "$APP_NAME" = collector ]; then upstream=collector.carrick.eu config=fly.toml; else upstream=data.carrick.eu config=query.toml; fi
+              curl -fsS --max-time 20 "https://$upstream/health" || { echo "$upstream does not answer"; exit 1; }
+              (cd fly/forwarder && flyctl deploy -a "$app" -c "$config" --ha=false --wait-timeout 300)
               sleep 10
               curl -fsS --max-time 60 "https://$app.fly.dev/health"
+              ;;
+            last-run)
+              # When the collector's last run ended, how long it took and the jobs that failed (names and streaks).
+              curl -fsS --max-time 60 -H "Authorization: Bearer $ADMIN_SECRET" https://collector.carrick.eu/admin/state \
+                | jq -r '.last_run | "at \(.at), \(.seconds) s", (.failures[]? | "failed: \(.source) \(.job), \(.runs) runs")'
+              # With arg=errors, the first three errors too, without URLs, long numbers or anything past 100 characters.
+              if [ "$ARG" = errors ]; then
+                curl -fsS --max-time 60 -H "Authorization: Bearer $ADMIN_SECRET" https://collector.carrick.eu/admin/state \
+                  | jq -r '.last_run.failures[:3][] | "\(.source): \(.error)"' \
+                  | sed -E 's#[a-z]+://[^ )"]*#URL#g; s#[0-9]{6,}#N#g' | cut -c1-100
+              fi
               ;;
             compare-next)
               [ "$APP_NAME" = query-server ] || { echo "compare-next is for query-server"; exit 1; }

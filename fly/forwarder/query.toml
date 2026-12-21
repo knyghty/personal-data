@@ -1,0 +1,27 @@
+# The query server's Fly app after the move to scriptorium: a forwarder to https://data.carrick.eu. Deployed by the
+# fly-ops op `forward`; duckdb/fly.toml is the query server it replaced, kept to roll back with `fly deploy`.
+app = "dawn-meadowbrook-804"
+primary_region = "ams"
+kill_timeout = "300s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  UPSTREAM = "data.carrick.eu"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+# The query server's volume stays, with its lake, for a rollback.
+[[mounts]]
+  source = "data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
