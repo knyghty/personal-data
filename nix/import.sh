@@ -12,6 +12,20 @@ if [ "$RCLONE_CONFIG_TIGRIS_TYPE" = s3 ]; then
 fi
 
 rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUCKET_NAME/raw" "$dir/import/raw"
+
+# At the cutover, fly-ops export-state puts the Fly collector's state.json (its cursors and tokens) and the query
+# server's passkeys.json in the bucket's cutover/. They are installed once, and then the collector may start.
+[ -d "$dir/cutover" ] || mkdir -m 700 "$dir/cutover"
+rclone copy "tigris:$BUCKET_NAME/cutover" "$dir/cutover"
+if [ -s "$dir/cutover/state.json" ] && [ ! -e "$dir/cutover/installed" ]; then
+  install -o personal-data-collector -g personal-data -m 600 "$dir/cutover/state.json" "$dir/collector/state.json"
+  if [ -s "$dir/cutover/passkeys.json" ]; then
+    install -o personal-data-query -g personal-data-query -m 600 "$dir/cutover/passkeys.json" "$dir/query/passkeys.json"
+  fi
+  touch "$dir/cutover/installed"
+  echo "installed the collector state and passkeys from the cutover"
+  systemctl start --no-block personal-data-collector.service || true
+fi
 # As the query server's user: a day's directory made by root would refuse the server's own entries until the chown.
 mkdir -p "$dir/query/logs/queries"
 chown -R personal-data-query:personal-data-query "$dir/query/logs"

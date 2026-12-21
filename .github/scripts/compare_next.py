@@ -32,6 +32,24 @@ def counts(base: str) -> dict[str, int]:
     return {row["name"]: int(row["n"] or 0) for row in rows}
 
 
+def scalar(base: str, sql: str) -> object:
+    try:
+        rows = request(f"{base}/sql", sql.encode())
+    except Exception as e:  # noqa: BLE001
+        return f"error {type(e).__name__}"
+    assert isinstance(rows, list)
+    return next(iter(rows[0].values())) if rows else None
+
+
+INGESTED = "SELECT tbl, count(*) AS n, count(DISTINCT filename) AS d FROM staging._ingested GROUP BY tbl"
+
+
+def ingested(base: str) -> dict[str, tuple[int, int]]:
+    rows = request(f"{base}/sql", INGESTED.encode())
+    assert isinstance(rows, list)
+    return {row["tbl"]: (int(row["n"]), int(row["d"])) for row in rows}
+
+
 def main() -> None:
     status = request(f"{NEXT}/{TOKEN}/status")
     assert isinstance(status, dict)
@@ -40,15 +58,27 @@ def main() -> None:
     print(f"next failures: {len(status.get('failures', []))}")
     for line in status.get("failures", []):
         print(f"  {line.split(':')[0]}")
+    # Table stats overcount on a lake whose small files were merged, so a table whose stats differ is counted exactly.
     live, nxt = counts(LIVE), counts(NEXT)
+    detail = bool(os.environ.get("DETAIL"))
     same = 0
     for name in sorted(live.keys() | nxt.keys()):
         a, b = live.get(name), nxt.get(name)
+        if a != b and a is not None and b is not None and name != "staging._ingested":
+            a, b = scalar(LIVE, f"SELECT count(*) FROM {name}"), scalar(NEXT, f"SELECT count(*) FROM {name}")
         if a == b:
             same += 1
-        else:
-            print(f"differs: {name}: live {a}, next {b}")
+            continue
+        line = f"differs: {name}: live {a}, next {b}"
+        if detail and isinstance(b, int) and b < 3_000_000:
+            line += f", next distinct {scalar(NEXT, f'SELECT count(*) FROM (SELECT DISTINCT * FROM {name})')}"
+        print(line)
     print(f"{same} of {len(live)} live tables hold as many rows on next")
+    if detail:
+        a, b = ingested(LIVE), ingested(NEXT)
+        for tbl in sorted(a.keys() | b.keys()):
+            if a.get(tbl) != b.get(tbl):
+                print(f"ingested {tbl}: live (rows, files) {a.get(tbl)}, next {b.get(tbl)}")
 
 
 main()
