@@ -12,9 +12,9 @@ on:
         type: choice
         options: [collector, query-server]
       op:
-        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed. compare-next (query-server): the build status of the query server on scriptorium and every table whose row count differs from Fly's."
+        description: "status: machines and releases. start, restart: every machine. memory: scale memory to arg MB. vm: scale to size arg. rollback: put every machine on the image of release arg (a number from status). gzip-size (query-server): raw bytes per source, plain, gzip, zstd and xz, and the lake's size. rss: each process's memory now and at its peak. memtest (query-server): a full rebuild into a scratch lake, with each table's peak memory; arg sets build settings, like DUCKDB_BUILD_MEMORY_LIMIT=768MB DUCKDB_BUILD_THREADS=2, and REF=<commit sha> builds with that commit's build.py and tables.sql; COMPARE=1 then names the tables whose rows differ from the live ones. merge (query-server): run a build with the daily merge of small files now. failures (query-server): the tables the last build failed. compare-next (query-server): the build status of the query server on scriptorium and every table whose row count differs from Fly's. Cutover to scriptorium, in this order (collector): stop-hourly destroys the scheduled machine that starts the hourly run; export-state copies the collector's state.json and the query server's passkeys.json to the bucket's cutover/, which the host's import installs; forward deploys fly/forwarder, which passes every request on to https://collector.carrick.eu."
         type: choice
-        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures, compare-next]
+        options: [status, start, restart, memory, vm, rollback, gzip-size, rss, memtest, merge, failures, compare-next, stop-hourly, export-state, forward]
       arg:
         description: Argument of memory, vm, rollback or memtest
         required: false
@@ -115,6 +115,51 @@ jobs:
               [ "$APP_NAME" = query-server ] || { echo "failures is for query-server"; exit 1; }
               code=$(base64 -w0 .github/scripts/failures.py)
               flyctl ssh console -a "$app" -C "python -c \"import base64; exec(base64.b64decode('$code'))\""
+              ;;
+            stop-hourly)
+              [ "$APP_NAME" = collector ] || { echo "stop-hourly is for collector"; exit 1; }
+              for id in $(flyctl machine list -a "$app" --json | jq -r '.[] | select(.config.metadata.fly_process_group != "app") | .id'); do
+                flyctl machine destroy "$id" -a "$app" --force
+              done
+              flyctl machine list -a "$app" --json | jq -r '.[] | "\(.id) \(.state) \(.config.metadata.fly_process_group // "scheduled")"'
+              ;;
+            export-state)
+              [ "$APP_NAME" = collector ] || { echo "export-state is for collector"; exit 1; }
+              # A run after the export would use tokens the copy no longer holds, so the hourly trigger goes first.
+              scheduled=$(flyctl machine list -a "$app" --json | jq -r '.[] | select(.config.metadata.fly_process_group != "app") | .id')
+              [ -z "$scheduled" ] || { echo "run stop-hourly first"; exit 1; }
+              umask 077
+              work=$(mktemp -d)
+              # fetch APP TOKEN PATH OUT: the file's bytes, or nothing if it is not there; never printed.
+              fetch() {
+                for _ in 1 2 3; do curl -fsS -o /dev/null "https://$1.fly.dev/health" || true; sleep 5; done
+                FLY_API_TOKEN="$2" flyctl ssh console -q -a "$1" -C "sh -c 'test -e $3 && base64 -w0 $3 || true'" \
+                  | tr -d '\r\n' | base64 -d > "$4"
+              }
+              fetch glimmering-voice-610 "$COLLECTOR_TOKEN" /data/state.json "$work/state.json"
+              fetch dawn-meadowbrook-804 "$QUERY_TOKEN" /data/passkeys.json "$work/passkeys.json"
+              python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$work/state.json"
+              [ ! -s "$work/passkeys.json" ] || python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$work/passkeys.json"
+              for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT_URL_S3 BUCKET_NAME; do
+                value=$(FLY_API_TOKEN="$COLLECTOR_TOKEN" flyctl ssh console -a glimmering-voice-610 -q -C "printenv $name" | tr -d '\r\n')
+                [ -n "$value" ] || { echo "no $name"; exit 1; }
+                echo "::add-mask::$value"
+                export "$name=$value"
+              done
+              for f in state.json passkeys.json; do
+                [ -s "$work/$f" ] || { echo "$f: not on Fly"; continue; }
+                AWS_DEFAULT_REGION=auto aws s3 cp --only-show-errors --endpoint-url "$AWS_ENDPOINT_URL_S3" \
+                  "$work/$f" "s3://$BUCKET_NAME/cutover/$f"
+                echo "$f: $(wc -c < "$work/$f") bytes copied to cutover/"
+              done
+              rm -rf "$work"
+              ;;
+            forward)
+              [ "$APP_NAME" = collector ] || { echo "forward is for collector"; exit 1; }
+              curl -fsS --max-time 20 https://collector.carrick.eu/health || { echo "collector.carrick.eu does not answer"; exit 1; }
+              flyctl deploy -a "$app" -c fly/forwarder/fly.toml --ha=false --wait-timeout 300
+              sleep 10
+              curl -fsS --max-time 60 "https://$app.fly.dev/health"
               ;;
             compare-next)
               [ "$APP_NAME" = query-server ] || { echo "compare-next is for query-server"; exit 1; }

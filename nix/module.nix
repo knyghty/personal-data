@@ -23,6 +23,7 @@ let
       coreutils
       curl
       util-linux
+      systemd
     ];
     text = builtins.readFile ./import.sh;
   };
@@ -192,6 +193,9 @@ in
         "personal-data-query.service"
       ];
       wants = [ "network-online.target" ];
+      # Its tokens and cursors are in state.json: without it the collector would start over from nothing. The
+      # import installs it at the cutover; a new host gets it from a backup.
+      unitConfig.ConditionPathExists = "${dir}/collector/state.json";
       environment = {
         RAW_ROOT = dir;
         STATE_PATH = "${dir}/collector/state.json";
