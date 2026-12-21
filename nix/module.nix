@@ -27,6 +27,19 @@ let
     ];
     text = builtins.readFile ./import.sh;
   };
+  drillScript = pkgs.writeShellApplication {
+    name = "personal-data-restore-drill";
+    runtimeInputs = with pkgs; [
+      restic
+      jq
+      findutils
+      coreutils
+      diffutils
+      gnugrep
+      gawk
+    ];
+    text = builtins.readFile ./restore-drill.sh;
+  };
 
   hardening = {
     NoNewPrivileges = true;
@@ -308,6 +321,35 @@ in
         StateDirectory = "personal-data-backup";
         # When the last backup succeeded, for monitoring.
         ExecStartPost = "${lib.getExe' pkgs.coreutils "touch"} /var/lib/personal-data-backup/last-success";
+      };
+    };
+
+    # Each day, a real restore from the repository of one day of raw/ and the state, compared with the live files.
+    # The result lands in raw/backup/drill/ for the query server.
+    systemd.services.personal-data-restore-drill = lib.mkIf cfg.backup.enable {
+      description = "personal-data restore drill";
+      after = [ "restic-backups-personal-data.service" ];
+      restartIfChanged = false;
+      environment = {
+        DIR = dir;
+        RESTIC_CACHE_DIR = "/var/cache/personal-data-drill";
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        EnvironmentFile = cfg.backup.environmentFile;
+        ExecStart = lib.getExe drillScript;
+        CacheDirectory = "personal-data-drill";
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        MemoryMax = "768M";
+      };
+    };
+    systemd.timers.personal-data-restore-drill = lib.mkIf cfg.backup.enable {
+      wantedBy = [ "timers.target" ];
+      # After the :50 backup, clear of the next hourly run.
+      timerConfig = {
+        OnCalendar = "*-*-* 23:05:00 UTC";
+        Persistent = true;
       };
     };
 
