@@ -235,6 +235,9 @@ in
     # Until the cutover the bucket is the source of truth: copy what is new, as the collector would write it here.
     systemd.services.personal-data-import = lib.mkIf cfg.import.enable {
       description = "Copy personal-data's raw files from the Tigris bucket";
+      # A run takes minutes; started by a deploy it held the activation past deploy-rs's confirmation timeout. The
+      # timer starts the new script within 15 minutes.
+      restartIfChanged = false;
       after = [
         "network-online.target"
         "personal-data-query.service"
