@@ -15,7 +15,7 @@ rclone copy --fast-list --transfers 16 --stats-one-line --stats 60s "tigris:$BUC
 
 # At the cutover, fly-ops export-state puts the Fly collector's state.json (its cursors and tokens) and the query
 # server's passkeys.json in the bucket's cutover/. They are installed once, and then the collector may start.
-mkdir -p -m 700 "$dir/cutover"
+[ -d "$dir/cutover" ] || mkdir -m 700 "$dir/cutover"
 rclone copy "tigris:$BUCKET_NAME/cutover" "$dir/cutover"
 if [ -s "$dir/cutover/state.json" ] && [ ! -e "$dir/cutover/installed" ]; then
   install -o personal-data-collector -g personal-data -m 600 "$dir/cutover/state.json" "$dir/collector/state.json"
