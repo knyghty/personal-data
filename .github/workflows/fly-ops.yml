@@ -166,6 +166,12 @@ jobs:
               # When the collector's last run ended, how long it took and the jobs that failed (names and streaks).
               curl -fsS --max-time 60 -H "Authorization: Bearer $ADMIN_SECRET" https://collector.carrick.eu/admin/state \
                 | jq -r '.last_run | "at \(.at), \(.seconds) s", (.failures[]? | "failed: \(.source) \(.job), \(.runs) runs")'
+              # With arg=errors, the first three errors too, without URLs, long numbers or anything past 100 characters.
+              if [ "$ARG" = errors ]; then
+                curl -fsS --max-time 60 -H "Authorization: Bearer $ADMIN_SECRET" https://collector.carrick.eu/admin/state \
+                  | jq -r '.last_run.failures[:3][] | "\(.source): \(.error)"' \
+                  | sed -E 's#[a-z]+://[^ )"]*#URL#g; s#[0-9]{6,}#N#g' | cut -c1-100
+              fi
               ;;
             compare-next)
               [ "$APP_NAME" = query-server ] || { echo "compare-next is for query-server"; exit 1; }
