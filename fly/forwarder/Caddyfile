@@ -8,6 +8,11 @@
 }
 
 :8080 {
+	# One JSON line per request in the app's log, so fly-ops `traffic` can count who still comes this way.
+	log {
+		output stdout
+		format json
+	}
 	reverse_proxy https://{$UPSTREAM} {
 		header_up Host {$UPSTREAM}
 		# A push streams through; an /admin/run answers only when the run is done.
