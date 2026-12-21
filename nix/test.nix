@@ -43,14 +43,13 @@ self: {
     import json
 
     machine.wait_for_unit("personal-data-query.service")
-    machine.wait_for_unit("personal-data-collector.service")
     machine.wait_for_unit("caddy.service")
     machine.wait_for_open_port(8082)
-    machine.wait_for_open_port(8081)
     machine.wait_for_open_port(443)
 
     machine.succeed("curl -fsSk https://data.carrick.eu/health | grep -x ok")
-    machine.succeed("curl -fsSk https://collector.carrick.eu/health | grep -x ok")
+    # Without its state the collector stays down.
+    machine.fail("systemctl is-active personal-data-collector.service")
 
     # The query server reads the collector's raw/ through its own query/raw.
     machine.succeed("sudo -u personal-data-query ls /var/lib/personal-data/query/raw/")
@@ -68,7 +67,7 @@ self: {
     # The import turns the bucket's .json.gz into raw/ .json.zst the query server can read, and keeps the
     # query log the server's own.
     machine.succeed(
-        "mkdir -p /srv/bucket/raw/test/kind/2026/12/20 /srv/bucket/logs/queries/2026/12/20"
+        "mkdir -p /srv/bucket/raw/test/kind/2026/12/20 /srv/bucket/logs/queries/2026/12/20 /srv/bucket/cutover"
         " && echo '{}' | gzip > /srv/bucket/raw/test/kind/2026/12/20/one.json.gz"
         " && echo '{}' > /srv/bucket/logs/queries/2026/12/20/entry.json"
     )
@@ -85,6 +84,21 @@ self: {
     machine.succeed(f"zstd -dc {zst} | grep -qx '\\[\\]'")
     machine.succeed("test $(stat -c %U /var/lib/personal-data/query/logs/queries/2026/12/20) = personal-data-query")
     machine.succeed("sudo -u personal-data-query touch /var/lib/personal-data/query/logs/queries/2026/12/20/new")
+
+    # The cutover's state and passkeys are installed once, and the collector starts.
+    machine.succeed(
+        "mkdir -p /srv/bucket/cutover"
+        " && echo '{\"from\": \"fly\"}' > /srv/bucket/cutover/state.json"
+        " && echo '[]' > /srv/bucket/cutover/passkeys.json"
+    )
+    machine.succeed("systemctl start personal-data-import.service")
+    machine.wait_for_unit("personal-data-collector.service")
+    machine.wait_for_open_port(8081)
+    machine.succeed("curl -fsSk https://collector.carrick.eu/health | grep -x ok")
+    machine.succeed("test $(stat -c %U /var/lib/personal-data/query/passkeys.json) = personal-data-query")
+    machine.succeed("echo '{\"from\": \"later\"}' > /srv/bucket/cutover/state.json")
+    machine.succeed("systemctl start personal-data-import.service")
+    machine.fail("grep -q later /var/lib/personal-data/collector/state.json")
 
     # Nothing listens beyond Caddy.
     for port in (8081, 8082):
