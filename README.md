@@ -145,9 +145,9 @@ The deploy token expires after a year. When the deploy job starts failing with a
 
 ### Withings
 
-1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://<app>.fly.dev/withings/callback`. The notification callback is registered by the collector itself.
+1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://collector.carrick.eu/withings/callback`. The notification callback is registered by the collector itself.
 2. Put the client id and secret in `fly secrets`.
-3. Open `https://<app>.fly.dev/withings/auth?key=<ADMIN_SECRET>` in a browser and approve all scopes. The callback stores the tokens on the volume and subscribes to notifications.
+3. Open `https://collector.carrick.eu/withings/auth?key=<ADMIN_SECRET>` in a browser and approve all scopes. The callback stores the tokens on the volume and subscribes to notifications.
 4. The next run pulls the full history of measures, activity, workouts and sleep summaries. Per-minute sleep, intraday activity and ECG are pulled from `WITHINGS_BACKFILL_FROM` (`YYYY-MM-DD`, default one year back). Each run pulls 200 days, in commits of 20 days.
 
 Refresh tokens rotate and the collector saves each new one at once. If the refresh token expires (one year without a run) or you revoke the app, open the auth URL from step 3 again. Nothing else changes.
@@ -156,7 +156,7 @@ Refresh tokens rotate and the collector saves each new one at once. If the refre
 
 Install Health Auto Export on the iPhone (automations need the paid tier). Create REST API automations:
 
-- URL `https://<app>.fly.dev/apple-health/ingest`, method POST, format JSON, Export Version 2.
+- URL `https://collector.carrick.eu/apple-health/ingest`, method POST, format JSON, Export Version 2.
 - Header `Authorization` with value `Bearer <APPLE_HEALTH_SECRET>`.
 - Date range Since Last Sync. Sync every 1 hour. Batch Requests on.
 - One automation with data type Health Metrics and all metrics selected. The app sends single samples, with heart rate as Avg, Min and Max per reading. The automation name becomes the folder under `raw/apple_health/`.
@@ -227,7 +227,7 @@ Install:
 
    ```sh
    mkdir -p ~/Library/Application\ Support/personal-data-mac
-   printf '{"url": "https://glimmering-voice-610.fly.dev/screen-time/ingest", "secret": "%s"}\n' "$SCREEN_TIME_SECRET" \
+   printf '{"url": "https://collector.carrick.eu/screen-time/ingest", "secret": "%s"}\n' "$SCREEN_TIME_SECRET" \
      > ~/Library/Application\ Support/personal-data-mac/config.json
    ```
 
@@ -293,7 +293,7 @@ Install:
 3. Copy `pi/push_network.py` to `/config/custom_templates/` on the Pi (that folder is not served over HTTP, unlike `www/`) with `personal_data_network.json` next to it:
 
    ```json
-   {"url": "https://glimmering-voice-610.fly.dev/network/ingest", "secret": "<NETWORK_SECRET>",
+   {"url": "https://collector.carrick.eu/network/ingest", "secret": "<NETWORK_SECRET>",
     "unifi": {"url": "https://192.168.2.28:8443", "username": "<read-only admin>", "password": "<its password>", "site": "default"},
     "adguard_slug": "a0d7b954_adguard", "ha_user_id": "<user_id attribute of your person entity>"}
    ```
@@ -322,7 +322,7 @@ No setup. Open-Meteo needs no key. All times are UTC.
 To backfill, set a start date in the state:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer <ADMIN_SECRET>" -H "Content-Type: application/json" -d '{"weather/backfill_from": "2019-01-01"}' https://<app>.fly.dev/admin/state
+curl -X PUT -H "Authorization: Bearer <ADMIN_SECRET>" -H "Content-Type: application/json" -d '{"weather/backfill_from": "2019-01-01"}' https://collector.carrick.eu/admin/state
 ```
 
 Each hourly run then pulls 12 months, one file per month: the archive API (ERA5 reanalysis, hourly and daily) into `open_meteo_archive`, and the air quality history into `open_meteo_air_quality`. It stops two days before today and removes the key. Air quality covers 2019 on, pollen 2021 on. The backfill uses the current position, so start it at home.
@@ -342,7 +342,7 @@ Files carry the station number as suffix, with one file per page (`-2`, `-3`). T
 The first runs backfill from 2019-01-01, 26 weeks per run, so about 16 runs. When done, the collector sets `luchtmeetnet/backfill_done`. To backfill again, for example after adding a station:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer <ADMIN_SECRET>" -H "Content-Type: application/json" -d '{"luchtmeetnet/backfill_done": null, "luchtmeetnet/backfill_from": "2019-01-01"}' https://<app>.fly.dev/admin/state
+curl -X PUT -H "Authorization: Bearer <ADMIN_SECRET>" -H "Content-Type: application/json" -d '{"luchtmeetnet/backfill_done": null, "luchtmeetnet/backfill_from": "2019-01-01"}' https://collector.carrick.eu/admin/state
 ```
 
 The newest hours are not validated yet. Hourly runs do not fetch them again, so later corrections arrive only with a new backfill.
@@ -361,7 +361,7 @@ Each run lists the monetary accounts and pulls four lists per account: `payment`
 
 The user event feed is not used. It hides card settlements and savings transfers behind other event types, and its auto-save entries made one page of 200 events 20 MB.
 
-The daily job also registers a callback for the `MUTATION` category at `https://<app>.fly.dev/bunq/notify/<token>`. bunq posts there on every balance change and the collector pulls the new events at once. If the machine is stopped, bunq retries up to five times a minute apart, which covers the start. Existing callbacks on the account are kept.
+The daily job also registers a callback for the `MUTATION` category at `https://collector.carrick.eu/bunq/notify/<token>`. bunq posts there on every balance change and the collector pulls the new events at once. If the machine is stopped, bunq retries up to five times a minute apart, which covers the start. Existing callbacks on the account are kept.
 
 bunq allows 3 GET requests per 3 seconds, so the collector waits about a second between pages. The API key can move money, so it is never written to the repo or the logs.
 
@@ -459,7 +459,7 @@ AH's firewall blocks scripted logins, so the collector never logs in. Log in onc
 1. In the browser, open the developer tools on the Network tab and turn on Preserve log.
 2. In the same tab, open `https://login.ah.nl/login?client_id=appie-ios&response_type=code&redirect_uri=appie://login-exit` and log in.
 3. AH redirects to `appie://login-exit?code=...`, which the browser cannot open. Copy that URL from the address bar, or from the last request in the Network tab.
-4. Straight away, open `https://<app>.fly.dev/albert_heijn/auth?key=<ADMIN_SECRET>&code=<the URL>`. The bare code works too. The reply is `Albert Heijn connected`, and the tokens are on the volume.
+4. Straight away, open `https://collector.carrick.eu/albert_heijn/auth?key=<ADMIN_SECRET>&code=<the URL>`. The bare code works too. The reply is `Albert Heijn connected`, and the tokens are on the volume.
 
 Without a login the source is skipped. The access token lasts about two hours. A run refreshes it when it expires within ten minutes and stores the new refresh token at once, because the old one stops working. If the refresh fails, the run fails and asks for a new login: repeat the steps above.
 
@@ -482,8 +482,8 @@ Expected volume: about 5 KB per video.
 
 The `twitch` source says what the Twitch pages in browser history were, since Twitch has no watch history API. The screen time ingest queues the channel logins and past broadcast ids of new visits; each hourly run looks up to 2,000 of each up, 100 per Helix request, with an app token. With the owner's login, the daily job stores his follows and the subscriptions among them, each only when changed.
 
-1. At dev.twitch.tv, register an application: OAuth redirect `https://<app>.fly.dev/twitch/callback`, client type Confidential. Set `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`.
-2. Open `https://<app>.fly.dev/twitch/auth?key=<ADMIN_SECRET>` and approve. The refresh token is renewed on every daily run.
+1. At dev.twitch.tv, register an application: OAuth redirect `https://collector.carrick.eu/twitch/callback`, client type Confidential. Set `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`.
+2. Open `https://collector.carrick.eu/twitch/auth?key=<ADMIN_SECRET>` and approve. The refresh token is renewed on every daily run.
 
 To look up visits pushed before the source existed, put their logins and ids in `twitch/user/pending` and `twitch/video/pending` through `PUT /admin/state`.
 
@@ -538,8 +538,8 @@ The `kindle` source uses the unofficial API of the Kindle apps, signed like Audi
 The `google` source exports the owner's Google data with the [Data Portability API](https://developers.google.com/data-portability), available in the EEA, Switzerland and the UK. Each account starts two exports a day, the most Google allows: `activity`, My Activity from an hour before the previous export ended, and `snapshot`, everything else. The first exports took 5 to 25 minutes, and Google allows up to seven days; hourly runs poll them. A finished export's zip archives are unpacked and every file committed as `raw/google/<account>/YYYY/MM/DD/<export end>-<path in the archive>.<ext>`, except the index `archive_browser.json`. A JSON array over 20 MB, too large for one blob through GitHub's API, is split into `-partN` files of whole elements. Snapshot files are committed only when changed. Uploaded videos and Maps photos are not exported.
 
 1. In Google Cloud, enable the Data Portability API. Under Google Auth Platform, fill in Branding (name, support email, a logo, and any URL on the app for home page and privacy policy), then publish the app under Audience. It stays unverified, which Google allows for personal use; approving shows an "unverified app" warning to click through.
-2. Create an OAuth client of type Web application with redirect URI `https://<app>.fly.dev/google/callback`, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
-3. Open `https://<app>.fly.dev/google/auth?key=<ADMIN_SECRET>&account=<label>` and approve. A YouTube brand account has its own history: approve it as a second account with `&products=youtube,search`, picking it in Google's account list.
+2. Create an OAuth client of type Web application with redirect URI `https://collector.carrick.eu/google/callback`, and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+3. Open `https://collector.carrick.eu/google/auth?key=<ADMIN_SECRET>&account=<label>` and approve. A YouTube brand account has its own history: approve it as a second account with `&products=youtube,search`, picking it in Google's account list.
 
 Approve for 180 days, the longest Google offers; an app left in Testing gets 7 days whatever is picked. A day before access ends, the run fails with the link to approve again, which opens the usual issue. The link revokes the old grant first, because Google refuses scopes a live grant already covers.
 
@@ -549,9 +549,9 @@ Expected volume: the first export of an account used since 2007 is about 75 MB; 
 
 The `gmail` source stores the mail of the owner's Gmail accounts as metadata: the From, To, Cc, Subject, Date, List-Id and Message-ID headers, the labels, the size and the thread, as the [Gmail API](https://developers.google.com/gmail/api) returns them with `format=metadata`. Google's snippet, the first words of the body, is removed before the commit. Whole messages, bodies and attachments included, are stored only when the sender is in `GMAIL_FULL_SENDERS`, a comma-separated list of addresses or domains (a domain matches its subdomains): shops, railways and parcel services whose mail is a receipt or a ticket. Mail from anyone else never leaves Google as more than its headers.
 
-1. In the Google Cloud project of the `google` source, enable the Gmail API and add `https://<app>.fly.dev/gmail/callback` to the redirect URIs of the OAuth client. The same `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` serve both sources.
+1. In the Google Cloud project of the `google` source, enable the Gmail API and add `https://collector.carrick.eu/gmail/callback` to the redirect URIs of the OAuth client. The same `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` serve both sources.
 2. `fly secrets set GMAIL_FULL_SENDERS=thuisbezorgd.nl,amazon.nl,ns.nl`, or leave it unset for metadata only.
-3. Open `https://<app>.fly.dev/gmail/auth?key=<ADMIN_SECRET>&account=<label>` and approve, once per account. The label becomes the folder under `raw/gmail/`.
+3. Open `https://collector.carrick.eu/gmail/auth?key=<ADMIN_SECRET>&account=<label>` and approve, once per account. The label becomes the folder under `raw/gmail/`.
 
 The mail scope is one Google calls restricted. An unverified app in production may be refused it; then keep the app in Testing with the account as a test user, where access lasts 7 days. A day before access ends, the run fails with the link to approve again, which opens the usual issue. Approving again starts the mailbox walk over, so the first files after it repeat older mail; the tables keep one copy per message.
 
@@ -606,7 +606,7 @@ There is no API for the mortgage itself: PSD2 covers payment accounts only, and 
 
 The `ing` source reads the ING current account the mortgage is paid from through [Enable Banking](https://enablebanking.com)'s PSD2 account information API, which is free for linking one's own accounts. Set up once:
 
-1. Sign up at Enable Banking and register a production application in its control panel. Let it generate the private key, which downloads as `<application id>.pem`. Add `https://<app>.fly.dev/ing/callback` as a redirect URL.
+1. Sign up at Enable Banking and register a production application in its control panel. Let it generate the private key, which downloads as `<application id>.pem`. Add `https://collector.carrick.eu/ing/callback` as a redirect URL.
 2. Activate the application by linking your own ING account in the control panel. Without a contract, an application only reaches the accounts linked this way.
 3. Set the secrets. The key may be set with real line breaks or with `\n`:
 
@@ -614,7 +614,7 @@ The `ing` source reads the ING current account the mortgage is paid from through
    fly secrets set -a glimmering-voice-610 ENABLE_BANKING_APP_ID=<application id> ENABLE_BANKING_KEY="$(cat <application id>.pem)"
    ```
 
-4. Open `https://<app>.fly.dev/ing/auth?key=<ADMIN_SECRET>`, approve in ING, and wait for `ING linked`. The callback pulls up to two years of history at once, while the approval is fresh; if ING refuses that, 89 days.
+4. Open `https://collector.carrick.eu/ing/auth?key=<ADMIN_SECRET>`, approve in ING, and wait for `ING linked`. The callback pulls up to two years of history at once, while the approval is fresh; if ING refuses that, 89 days.
 
 Later runs pull the balances and the last seven days of transactions at most every six hours, as PSD2 allows four unattended reads a day. Replies are stored verbatim: `session`, `balances/<time>-<account>.json` and `transactions/<time>-<account>-p<page>.json`. Consent lasts as long as ING allows, at most 180 days. From a week before it ends the hourly job fails, which raises the usual alert: open `/ing/auth` again.
 
@@ -659,7 +659,7 @@ Failed GitHub Actions runs start the same routine. The `ci-failure` workflow run
 
 Sentry alerts reach the same routine, so it also hears about what is not a collector job: a missed or failed `hourly-run` check-in, an error logged outside a job, the deploy's smoke check, or a metric alert. The collector's `/sentry/alert` endpoint takes the alert rule action of a Sentry internal integration, checks its signature and fires the routine with the alert's title, message and link. It skips issues titled `Collector: ...`, which the run has already handed over. To connect it:
 
-1. In Sentry, open Settings > Developer Settings > Custom Integrations > Create New Integration > Internal Integration. Name it `Claude fixer`, set the webhook URL to `https://glimmering-voice-610.fly.dev/sentry/alert`, turn on **Alert Rule Action**, give Issue & Event read access, and leave every webhook box unchecked. Save and copy the **Client Secret**.
+1. In Sentry, open Settings > Developer Settings > Custom Integrations > Create New Integration > Internal Integration. Name it `Claude fixer`, set the webhook URL to `https://collector.carrick.eu/sentry/alert`, turn on **Alert Rule Action**, give Issue & Event read access, and leave every webhook box unchecked. Save and copy the **Client Secret**.
 2. `fly secrets set -a glimmering-voice-610 SENTRY_CLIENT_SECRET=...`
 3. In the alert rule for new and regressed issues in `personal-data`, add the action **Send a notification via Claude fixer** next to the email.
 
@@ -708,11 +708,11 @@ fly secrets set -a <app> MCP_TOKEN=$(openssl rand -hex 24) GITHUB_TOKEN=<read-on
 fly secrets set -a <app> AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_ENDPOINT_URL_S3=https://fly.storage.tigris.dev \
   AWS_REGION=auto BUCKET_NAME=personal-data-raw   # the keys fly storage create set on the collector
 fly deploy --ha=false
-curl -fsS -X POST https://<app>.fly.dev/<token>/rebuild   # first build: download and full build, a few minutes
-fly secrets set -a <collector app> INGEST_URL=https://<app>.fly.dev/<token>/ingest
+curl -fsS -X POST https://collector.carrick.eu/<token>/rebuild   # first build: download and full build, a few minutes
+fly secrets set -a <collector app> INGEST_URL=https://collector.carrick.eu/<token>/ingest
 ```
 
-Then add `https://<app>.fly.dev/<token>/mcp` as a custom connector in Claude (Settings, Connectors). The URL is the credential: keep it private, and change `MCP_TOKEN` to revoke it.
+Then add `https://collector.carrick.eu/<token>/mcp` as a custom connector in Claude (Settings, Connectors). The URL is the credential: keep it private, and change `MCP_TOKEN` to revoke it.
 
 ### Deploy the query server from GitHub
 
