@@ -41,5 +41,5 @@ jobs:
           body=$(jq -n --arg key "$workflow/$branch" --arg text "$text" '{key: $key, text: $text}')
           curl -fsS --retry 5 --retry-all-errors --max-time 60 -X POST \
             -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
-            --data "$body" https://glimmering-voice-610.fly.dev/admin/fixer
+            --data "$body" https://collector.carrick.eu/admin/fixer
           echo

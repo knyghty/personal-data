@@ -47,7 +47,7 @@ const BROWSER_CAP: usize = 20_000;
 /// Bytes of Claude Code session logs to read per run; the rest waits for the next run.
 const CLAUDE_BUDGET: u64 = 64 << 20;
 /// The collector's ingest endpoint, written into a new config.
-const DEFAULT_URL: &str = "https://glimmering-voice-610.fly.dev/screen-time/ingest";
+const DEFAULT_URL: &str = "https://collector.carrick.eu/screen-time/ingest";
 /// Messages to send per run; the rest waits for the next run.
 const MESSAGES_CAP: usize = 20_000;
 /// Obsidian notes to send per run; the rest waits for the next run.
