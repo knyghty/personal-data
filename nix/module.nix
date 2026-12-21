@@ -221,11 +221,9 @@ in
         ) cfg.collector.environmentFile;
         User = "personal-data-collector";
         Group = "personal-data";
-        ReadWritePaths = [
-          "${dir}/raw"
-          "${dir}/incoming"
-          "${dir}/collector"
-        ];
+        # One mount, not one each for raw/, incoming/ and collector/: a rename from incoming/ into raw/ fails
+        # across two mounts. File modes keep the collector out of the rest.
+        ReadWritePaths = [ dir ];
         MemoryMax = "400M";
         # A run in progress finishes its uploads first.
         TimeoutStopSec = "5min";

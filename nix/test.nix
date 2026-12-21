@@ -95,6 +95,12 @@ self: {
     machine.wait_for_unit("personal-data-collector.service")
     machine.wait_for_open_port(8081)
     machine.succeed("curl -fsSk https://collector.carrick.eu/health | grep -x ok")
+    # The collector's own files go through incoming/ into raw/, a rename inside its sandbox.
+    machine.succeed(
+        "curl -fsS -X PUT -H 'Authorization: Bearer test-admin' --data-binary '{}'"
+        " http://127.0.0.1:8081/admin/raw/test/kind/2026/12/21/put.json"
+    )
+    machine.succeed("sudo -u personal-data-query zstd -dc /var/lib/personal-data/query/raw/test/kind/2026/12/21/put.json.zst | grep -qx '{}'")
     machine.succeed("test $(stat -c %U /var/lib/personal-data/query/passkeys.json) = personal-data-query")
     machine.succeed("echo '{\"from\": \"later\"}' > /srv/bucket/cutover/state.json")
     machine.succeed("systemctl start personal-data-import.service")
