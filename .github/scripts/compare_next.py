@@ -32,6 +32,24 @@ def counts(base: str) -> dict[str, int]:
     return {row["name"]: int(row["n"] or 0) for row in rows}
 
 
+def scalar(base: str, sql: str) -> object:
+    try:
+        rows = request(f"{base}/sql", sql.encode())
+    except Exception as e:  # noqa: BLE001
+        return f"error {type(e).__name__}"
+    assert isinstance(rows, list)
+    return next(iter(rows[0].values())) if rows else None
+
+
+INGESTED = "SELECT tbl, count(*) AS n, count(DISTINCT filename) AS d FROM staging._ingested GROUP BY tbl"
+
+
+def ingested(base: str) -> dict[str, tuple[int, int]]:
+    rows = request(f"{base}/sql", INGESTED.encode())
+    assert isinstance(rows, list)
+    return {row["tbl"]: (int(row["n"]), int(row["d"])) for row in rows}
+
+
 def main() -> None:
     status = request(f"{NEXT}/{TOKEN}/status")
     assert isinstance(status, dict)
@@ -49,6 +67,18 @@ def main() -> None:
         else:
             print(f"differs: {name}: live {a}, next {b}")
     print(f"{same} of {len(live)} live tables hold as many rows on next")
+    if os.environ.get("DETAIL"):
+        differing = [n for n in sorted(live.keys() & nxt.keys()) if live[n] != nxt[n] and not n.startswith("staging._")]
+        for name in differing:
+            exact = {b: scalar(b, f"SELECT count(*) FROM {name}") for b in (LIVE, NEXT)}
+            line = f"exact {name}: live {exact[LIVE]}, next {exact[NEXT]}"
+            if live[name] < 3_000_000:
+                line += f", next distinct {scalar(NEXT, f'SELECT count(*) FROM (SELECT DISTINCT * FROM {name})')}"
+            print(line)
+        a, b = ingested(LIVE), ingested(NEXT)
+        for tbl in sorted(a.keys() | b.keys()):
+            if a.get(tbl) != b.get(tbl):
+                print(f"ingested {tbl}: live (rows, files) {a.get(tbl)}, next {b.get(tbl)}")
 
 
 main()

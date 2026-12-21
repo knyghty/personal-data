@@ -123,6 +123,6 @@ jobs:
               MCP_TOKEN=$(flyctl ssh console -a "$app" -q -C "printenv MCP_TOKEN" | tr -d '\r\n')
               [ -n "$MCP_TOKEN" ] || { echo "no MCP_TOKEN"; exit 1; }
               echo "::add-mask::$MCP_TOKEN"
-              MCP_TOKEN="$MCP_TOKEN" python3 .github/scripts/compare_next.py
+              MCP_TOKEN="$MCP_TOKEN" DETAIL="$ARG" python3 .github/scripts/compare_next.py
               ;;
           esac
