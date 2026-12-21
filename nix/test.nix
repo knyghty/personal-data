@@ -6,7 +6,10 @@ self: {
     {
       imports = [ self.nixosModules.default ];
       virtualisation.memorySize = 2048;
-      environment.systemPackages = [ pkgs.zstd ];
+      environment.systemPackages = [
+        pkgs.zstd
+        pkgs.jq
+      ];
       services.personal-data = {
         enable = true;
         query.environmentFile = "${pkgs.writeText "query.env" ''
@@ -125,6 +128,13 @@ self: {
         " && cmp /var/lib/personal-data/query/passkeys.json /tmp/restore/var/lib/personal-data/query/passkeys.json"
     )
     machine.fail("test -e /tmp/restore/var/lib/personal-data/query/lake.sqlite")
+    # The daily drill restores a day of raw/ and finds every file the same.
+    machine.succeed("systemctl start personal-data-restore-drill.service")
+    machine.succeed(
+        "sudo -u personal-data-query sh -c 'cat /var/lib/personal-data/query/raw/backup/drill/*/*/*/*.json'"
+        " | jq -e '.ok and .files_same > 0 and .files_missing == 0 and .state_ok'"
+    )
+    machine.succeed("systemctl list-timers | grep personal-data-restore-drill")
 
     # Nothing listens beyond Caddy.
     for port in (8081, 8082):
