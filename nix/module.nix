@@ -100,6 +100,11 @@ in
       environmentFile = secretFile "bucket's (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_ENDPOINT_URL_S3, BUCKET_NAME)";
     };
 
+    backup = {
+      enable = lib.mkEnableOption "an hourly restic backup of raw/, the collector's state, the passkeys and the query log";
+      environmentFile = secretFile "restic repository's (RESTIC_REPOSITORY, RESTIC_PASSWORD and, for B2, B2_ACCOUNT_ID and B2_ACCOUNT_KEY)";
+    };
+
     collector = {
       enable = lib.mkEnableOption "the collector and its hourly run";
       host = lib.mkOption {
@@ -267,6 +272,42 @@ in
       timerConfig = {
         OnBootSec = "2min";
         OnUnitInactiveSec = "15min";
+      };
+    };
+
+    # Everything that can't be made again. The lake is left out: build.py makes it again from raw/.
+    services.restic.backups.personal-data = lib.mkIf cfg.backup.enable {
+      initialize = true;
+      inherit (cfg.backup) environmentFile;
+      paths = [
+        "${dir}/raw"
+        "${dir}/collector"
+        "${dir}/query/passkeys.json"
+        "${dir}/query/logs"
+      ];
+      pruneOpts = [
+        "--keep-hourly 48"
+        "--keep-daily 14"
+        "--keep-weekly 8"
+        "--keep-monthly 24"
+      ];
+      checkOpts = [ "--read-data-subset=2%" ];
+      # Clear of the hourly run at :23 and its build.
+      timerConfig = {
+        OnCalendar = "*:50";
+        Persistent = true;
+        RandomizedDelaySec = "2min";
+      };
+    };
+    systemd.services.restic-backups-personal-data = lib.mkIf cfg.backup.enable {
+      restartIfChanged = false;
+      serviceConfig = {
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        MemoryMax = "768M";
+        StateDirectory = "personal-data-backup";
+        # When the last backup succeeded, for monitoring.
+        ExecStartPost = "${lib.getExe' pkgs.coreutils "touch"} /var/lib/personal-data-backup/last-success";
       };
     };
 
