@@ -117,7 +117,7 @@ self: {
     # The backup holds raw/ and the collector's state, and a restore gives them back.
     machine.succeed("systemctl start restic-backups-personal-data.service")
     machine.succeed("test -e /var/lib/personal-data-backup/last-success")
-    machine.succeed("restic-personal-data snapshots | grep -q personal-data")
+    machine.succeed("restic-personal-data snapshots | grep personal-data >/dev/null")
     machine.succeed(
         "restic-personal-data restore latest --target /tmp/restore"
         f" && cmp {zst} /tmp/restore{zst}"
