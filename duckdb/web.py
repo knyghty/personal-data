@@ -360,6 +360,15 @@ def _registration(handler):
     return wrapper
 
 
+def token_routes(token: str) -> list[Route]:
+    """Passkey registration under one token."""
+    return [
+        Route(f"/{token}/passkey", register_page),
+        Route(f"/{token}/passkey/options", register_options, methods=["POST"]),
+        Route(f"/{token}/passkey/verify", register_verify, methods=["POST"]),
+    ]
+
+
 def auth_routes(token: str) -> list[Route]:
     return [
         Route("/passkey/handoff", handoff),
@@ -367,9 +376,7 @@ def auth_routes(token: str) -> list[Route]:
         Route("/passkey", _registration(register_page)),
         Route("/passkey/options", _registration(register_options), methods=["POST"]),
         Route("/passkey/verify", _registration(register_verify), methods=["POST"]),
-        Route(f"/{token}/passkey", register_page),
-        Route(f"/{token}/passkey/options", register_options, methods=["POST"]),
-        Route(f"/{token}/passkey/verify", register_verify, methods=["POST"]),
+        *token_routes(token),
         Route("/login", login_page),
         Route("/login/options", login_options, methods=["POST"]),
         Route("/login/verify", login_verify, methods=["POST"]),

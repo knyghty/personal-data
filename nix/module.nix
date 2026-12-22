@@ -105,6 +105,11 @@ in
         default = 8082;
       };
       environmentFile = secretFile "query server's MCP_TOKEN, GITHUB_TOKEN, SESSION_SECRET and SENTRY_DSN";
+      extraEnvironmentFiles = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "More environment files, read after environmentFile, so they override it (a new MCP_TOKEN and MCP_TOKEN_PREVIOUS).";
+      };
       inherit settings;
     };
 
@@ -129,6 +134,11 @@ in
         default = 8081;
       };
       environmentFile = secretFile "collector's (ADMIN_SECRET, INGEST_URL, the API keys)";
+      extraEnvironmentFiles = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "More environment files, read after environmentFile, so they override it (INGEST_URL with a new token).";
+      };
       inherit settings;
     };
   };
@@ -189,7 +199,9 @@ in
       // cfg.query.settings;
       serviceConfig = hardening // {
         ExecStart = lib.getExe query;
-        EnvironmentFile = lib.optional (cfg.query.environmentFile != null) cfg.query.environmentFile;
+        EnvironmentFile =
+          lib.optional (cfg.query.environmentFile != null) cfg.query.environmentFile
+          ++ cfg.query.extraEnvironmentFiles;
         User = "personal-data-query";
         Group = "personal-data-query";
         SupplementaryGroups = [ "personal-data" ];
@@ -234,9 +246,9 @@ in
       // cfg.collector.settings;
       serviceConfig = hardening // {
         ExecStart = lib.getExe collector;
-        EnvironmentFile = lib.optional (
-          cfg.collector.environmentFile != null
-        ) cfg.collector.environmentFile;
+        EnvironmentFile =
+          lib.optional (cfg.collector.environmentFile != null) cfg.collector.environmentFile
+          ++ cfg.collector.extraEnvironmentFiles;
         User = "personal-data-collector";
         Group = "personal-data";
         # One mount, not one each for raw/, incoming/ and collector/: a rename from incoming/ into raw/ fails
