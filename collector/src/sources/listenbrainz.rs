@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
+use reqwest::header::CONNECTION;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -36,8 +37,8 @@ const PACE_MS: u64 = if cfg!(test) { 0 } else { 250 };
 /// Requests per hourly run, so a long history backfills over several runs.
 const PAGES_PER_RUN: u64 = if cfg!(test) { 3 } else { 50 };
 /// Extra attempts for 5xx replies, network errors and replies that are not JSON. The API's browser check answers about
-/// half of all requests, sometimes several in a row.
-const RETRIES: u64 = 5;
+/// half of all connections, and every request on such a connection, so the retries each open a new one.
+const RETRIES: u64 = 8;
 /// Pause before the first retry, doubled for the second.
 const RETRY_PAUSE_MS: u64 = if cfg!(test) { 0 } else { 2000 };
 /// Keys of the stored listens within the lookback, with their times.
@@ -76,6 +77,10 @@ impl Api<'_> {
             let mut builder = self.app.http.get(&url).query(&params);
             if let Some(token) = self.token.as_ref() {
                 builder = builder.header("Authorization", format!("Token {token}"));
+            }
+            if attempt > 0 {
+                // Off the pooled connection, which would get the same answer again.
+                builder = builder.header(CONNECTION, "close");
             }
             let message = match builder.send().await {
                 Ok(resp) => {

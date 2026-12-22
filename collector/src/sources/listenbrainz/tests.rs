@@ -303,6 +303,45 @@ async fn non_json_replies_are_retried() -> Result<()> {
     Ok(())
 }
 
+/// The browser check answers every request on a connection it picked, so retries leave that connection.
+#[tokio::test]
+async fn browser_check_on_a_connection_is_left_behind() -> Result<()> {
+    let listen = Utc::now().timestamp().saturating_sub(60);
+    let (app, _recorded, _fake) = setup(vec![listen]).await;
+    let check = testing::serve(Router::new().fallback(async || "<html>verifying</html>")).await;
+    // In front of the fake: the first connection gets the check for as long as it lives, the rest pass through.
+    let listener = tri!(TcpListener::bind("127.0.0.1:0").await);
+    let addr = tri!(listener.local_addr());
+    let strip = |url: &str| url.trim_start_matches("http://").to_owned();
+    let (checked, upstream) = (strip(&check), strip(&app.cfg.listenbrainz_api_url));
+    drop(tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((mut client, _)) = listener.accept().await {
+            let target = if mem::take(&mut first) {
+                checked.clone()
+            } else {
+                upstream.clone()
+            };
+            drop(tokio::spawn(async move {
+                if let Ok(mut server) = TcpStream::connect(target).await {
+                    drop(copy_bidirectional(&mut client, &mut server).await);
+                }
+            }));
+        }
+    }));
+    let (github, recorded) = testing::fake_github().await;
+    let behind = testing::app_with(&github, |cfg| {
+        cfg.listenbrainz_user = Some("alex".to_owned());
+        cfg.listenbrainz_api_url = format!("http://{addr}");
+    });
+    tri!(ListenBrainz.hourly(&behind).await);
+    ensure!(
+        tri!(committed(&recorded)) == [listen],
+        "the listen committed over a new connection"
+    );
+    Ok(())
+}
+
 /// Other errors fail the run.
 #[tokio::test]
 async fn client_errors_fail() -> Result<()> {
