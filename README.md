@@ -90,6 +90,8 @@ Run the collector locally with the same environment variables and `cargo run` in
 
 A merge to `main` deploys nothing by itself. Run `nix flake update personal-data` in `knyghty/infra` and merge that; infra's CI deploys every host with deploy-rs, in about 25 minutes. `.github/workflows/collector.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc` with `RUSTDOCFLAGS=-D warnings` and `cargo test`. `collector/Cargo.toml` turns on every stable rustc, clippy and rustdoc lint, the restriction group included, and forbids `unsafe`. Nothing is allowed back, so any warning fails the build. The `?` operator is one of the banned items, so the code uses the `tri!` macro from `src/tri.rs` instead. `mac/` has the same lints, checked by `.github/workflows/mac.yml` on a macOS runner. `.github/workflows/nix.yml` runs `nix flake check`, which builds both services and runs the VM test in `nix/test.nix`.
 
+`.github/workflows/memtest.yml` measures a commit's build before it is merged (CLAUDE.md). It posts the commit to the query server's `POST /memtest` (Bearer the OIDC token GitHub gives the workflow's run, audience `personal-data-memtest`: no other caller and no secret), which leaves a request for the `personal-data-memtest` path unit. That service runs `duckdb/memtest.py`: a full rebuild into `query/memtest/` with the request's `DUCKDB_*` settings, under its own 1.5 GB cap, which it deletes afterwards. `GET /memtest` serves its filtered output until the next request.
+
 ### Withings
 
 1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://collector.carrick.eu/withings/callback`. The notification callback is registered by the collector itself.

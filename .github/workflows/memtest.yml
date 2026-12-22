@@ -1,0 +1,59 @@
+name: memtest
+
+# Rebuilds every table on scriptorium into a scratch lake with build.py and tables.sql from a commit, at the
+# production memory limits, and prints each statement's peak and every table that failed; with compare, also the
+# tables whose rows differ from the live lake (CLAUDE.md). The host's personal-data-memtest service runs it when the
+# query server's POST /memtest asks. The log is public: the host passes only peaks, timings and table names.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit sha of build.py and tables.sql (default the dispatched commit)
+        required: false
+      compare:
+        description: Name the tables whose rows differ from the live lake
+        type: boolean
+        default: true
+      settings:
+        description: More NAME=value pairs, such as DUCKDB_BUILD_MEMORY_LIMIT=384MB
+        required: false
+
+# The query server takes the OIDC token GitHub gives this workflow's run, and no other caller.
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: memtest
+
+jobs:
+  memtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Run the memtest on scriptorium
+        env:
+          REF: ${{ inputs.ref || github.sha }}
+          COMPARE: ${{ inputs.compare }}
+          SETTINGS: ${{ inputs.settings }}
+        run: |
+          url=https://data.carrick.eu/memtest
+          token() {
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=personal-data-memtest" | jq -r .value
+          }
+          body="REF=$REF${SETTINGS:+ $SETTINGS}"
+          if [ "$COMPARE" = true ]; then body="$body COMPARE=1"; fi
+          curl -fsS --retry 3 -H "Authorization: Bearer $(token)" --data-raw "$body" "$url"
+          shown=0
+          for _ in $(seq 120); do
+            sleep 30
+            curl -fsS --retry 3 -H "Authorization: Bearer $(token)" "$url" > log || continue
+            tail -n +$((shown + 1)) log
+            shown=$(wc -l < log)
+            if grep -qx 'memtest done' log; then
+              grep -q '^build exit 0 after' log && ! grep -q '^failed: ' log
+              exit
+            fi
+          done
+          echo "no result after an hour"
+          exit 1

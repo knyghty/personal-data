@@ -41,11 +41,11 @@ When you add a source or a table:
 7. Only if the source stays under about 30 MB in all and 1.5 MB of new files a fortnight may the table read it whole:
    add it to `duckdb/whole_tables.txt` under a line that says why.
 
-Before merging a change to `tables.sql` or `build.py`, run the `fly-ops` workflow with `app=query-server`,
-`op=memtest` and `arg="REF=<commit sha> COMPARE=1"`: it rebuilds every table into a scratch lake with that commit at
-the production limits, prints each statement's peak memory and every table that failed, and names the tables whose
-rows differ from the live ones. No statement should peak far above the others (about 450 MB is normal, the limit plus
-Python), and a changed table should hold the same rows unless the change meant otherwise. The job log is public: it
-prints table names, row counts and peaks, never data.
+Before merging a change to `tables.sql` or `build.py`, dispatch the `memtest` workflow on the branch (`ref` defaults
+to the dispatched commit, `compare` is on): scriptorium rebuilds every table into a scratch lake with that commit at
+the production limits, and the job prints each statement's peak memory and every table that failed, and names the
+tables whose rows differ from the live ones. No statement should peak far above the others (about 450 MB is normal,
+the limit plus Python), and a changed table should hold the same rows unless the change meant otherwise. The job log
+is public: it prints table names, row counts and peaks, never data.
 
 `python duckdb/test_build.py` tests the incremental modes; `python duckdb/check_tables.py` is the CI check.

@@ -27,6 +27,7 @@ import time
 STARTED = time.time()  # before the imports, which are a good part of a cold start
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import re
@@ -43,6 +44,7 @@ telemetry.init("query-server")
 
 import duckdb
 import httpx
+import jwt
 import sentry_sdk
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -424,6 +426,57 @@ async def sql(request: Request) -> Response:
     return JSONResponse(rows)
 
 
+MEMTEST_REQUEST = os.path.join(ROOT, "memtest-request")  # personal-data-memtest.path starts the test when it appears
+MEMTEST_LOG = os.path.join(ROOT, "memtest.log")
+MEMTEST_ISSUER = os.environ.get("MEMTEST_ISSUER", "https://token.actions.githubusercontent.com")
+MEMTEST_JWKS = jwt.PyJWKClient(os.environ.get("MEMTEST_JWKS_URL", f"{MEMTEST_ISSUER}/.well-known/jwks"))
+MEMTEST_WORKFLOW = "knyghty/personal-data/.github/workflows/memtest.yml@"
+
+
+def memtest_caller(authorization: str | None) -> bool:
+    """Whether the bearer is an OIDC token GitHub gave this repo's memtest workflow for this audience."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    token = authorization.removeprefix("Bearer ")
+    try:
+        claims = jwt.decode(
+            token,
+            MEMTEST_JWKS.get_signing_key_from_jwt(token).key,
+            algorithms=["RS256"],
+            audience="personal-data-memtest",
+            issuer=MEMTEST_ISSUER,
+        )
+    except jwt.PyJWTError:
+        return False
+    return claims.get("repository") == "knyghty/personal-data" and str(claims.get("workflow_ref", "")).startswith(
+        MEMTEST_WORKFLOW
+    )
+
+
+async def memtest(request: Request) -> PlainTextResponse:
+    """POST: ask the host for a memtest with the body's NAME=value settings (see memtest.py); GET: its output so far,
+    which ends with `memtest done`. Only the memtest workflow can call it, with the OIDC token GitHub gives its run."""
+    if not await asyncio.to_thread(memtest_caller, request.headers.get("authorization")):
+        return PlainTextResponse("unauthorized\n", status_code=401)
+    if request.method == "GET":
+        try:
+            with open(MEMTEST_LOG) as f:
+                return PlainTextResponse(f.read())
+        except FileNotFoundError:
+            return PlainTextResponse("")
+    settings = (await request.body()).decode().strip()
+    if not re.fullmatch(r"(?:(?:DUCKDB_[A-Z_]+|REF|COMPARE)=[A-Za-z0-9.]+(?: |$))*", settings):
+        return PlainTextResponse("settings must be NAME=value pairs: DUCKDB_*, REF or COMPARE\n", status_code=400)
+    if os.path.exists(MEMTEST_REQUEST):
+        return PlainTextResponse("a memtest is already waiting\n", status_code=409)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(MEMTEST_LOG)
+    with open(MEMTEST_REQUEST + ".tmp", "w") as f:
+        f.write(settings + "\n")
+    os.replace(MEMTEST_REQUEST + ".tmp", MEMTEST_REQUEST)
+    return PlainTextResponse("requested\n", status_code=202)
+
+
 async def rebuild(request: Request) -> PlainTextResponse:
     code, log = await asyncio.to_thread(build_sync, [], True, True)
     return PlainTextResponse(log, status_code=500 if code else 200)
@@ -483,7 +536,7 @@ async def ingest(request: Request) -> Response:
 
 
 # Paths other machines call. Their requests keep the server up for MACHINE_IDLE_SECONDS, not IDLE_SECONDS.
-MACHINE_PATHS = {f"/{t}/{p}" for t in TOKENS for p in ("ingest", "status", "rebuild")} | {"/sql", "/health"}
+MACHINE_PATHS = {f"/{t}/{p}" for t in TOKENS for p in ("ingest", "status", "rebuild")} | {"/sql", "/health", "/memtest"}
 MCP_METHOD = re.compile(rb'"method"\s*:\s*"([^"]+)"')
 
 
@@ -614,6 +667,7 @@ app = Starlette(
         Route("/health", lambda request: PlainTextResponse("ok")),
         *(r for t in TOKENS for r in token_routes(t)),
         Route("/sql", sql, methods=["POST"]),
+        Route("/memtest", memtest, methods=["GET", "POST"]),
         *web.auth_routes(TOKEN),
         *(r for t in TOKENS[1:] for r in web.token_routes(t)),
         *web.map_routes(connect),

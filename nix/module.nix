@@ -70,6 +70,33 @@ let
     RestartSec = 5;
   };
 
+  queryEnvironment = {
+    RAW_LOCAL = "1";
+    RAW_ROOT = "${dir}/query";
+    LAKE_CATALOG = "${dir}/query/lake.sqlite";
+    LAKE_DATA = "${dir}/query/lake/";
+    QUERY_LOG_PREFIX = "${dir}/query/logs/queries/";
+    PASSKEYS_PATH = "${dir}/query/passkeys.json";
+    PUBLIC_HOSTS = lib.concatStringsSep "," cfg.query.hosts;
+    IDLE_SECONDS = "0";
+    HOST = "127.0.0.1";
+    PORT = toString cfg.query.port;
+    HOME = "${dir}/query";
+    RELEASE = release;
+    MALLOC_ARENA_MAX = "2";
+    # Queries share 1 GB. A build has its own 512 MB on one thread: with what Python and the catalog hold
+    # besides, it stays under about 850 MB, and a table that runs out of memory needs a rewrite that sorts or
+    # reads file by file, not a higher limit (CLAUDE.md). The daily merge of small files runs at COMPACT_HOUR_UTC.
+    DUCKDB_MEMORY_LIMIT = "1GB";
+    DUCKDB_THREADS = "2";
+    DUCKDB_BUILD_MEMORY_LIMIT = "512MB";
+    DUCKDB_BUILD_THREADS = "1";
+    DUCKDB_COMPACT_MEMORY_LIMIT = "512MB";
+    COMPACT_HOUR_UTC = "20";
+    SENTRY_AGENT_HINTS = "0";
+  }
+  // cfg.query.settings;
+
   secretFile =
     file:
     lib.mkOption {
@@ -173,32 +200,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      environment = {
-        RAW_LOCAL = "1";
-        RAW_ROOT = "${dir}/query";
-        LAKE_CATALOG = "${dir}/query/lake.sqlite";
-        LAKE_DATA = "${dir}/query/lake/";
-        QUERY_LOG_PREFIX = "${dir}/query/logs/queries/";
-        PASSKEYS_PATH = "${dir}/query/passkeys.json";
-        PUBLIC_HOSTS = lib.concatStringsSep "," cfg.query.hosts;
-        IDLE_SECONDS = "0";
-        HOST = "127.0.0.1";
-        PORT = toString cfg.query.port;
-        HOME = "${dir}/query";
-        RELEASE = release;
-        MALLOC_ARENA_MAX = "2";
-        # Queries share 1 GB. A build has its own 512 MB on one thread: with what Python and the catalog hold
-        # besides, it stays under about 850 MB, and a table that runs out of memory needs a rewrite that sorts or
-        # reads file by file, not a higher limit (CLAUDE.md). The daily merge of small files runs at COMPACT_HOUR_UTC.
-        DUCKDB_MEMORY_LIMIT = "1GB";
-        DUCKDB_THREADS = "2";
-        DUCKDB_BUILD_MEMORY_LIMIT = "512MB";
-        DUCKDB_BUILD_THREADS = "1";
-        DUCKDB_COMPACT_MEMORY_LIMIT = "512MB";
-        COMPACT_HOUR_UTC = "20";
-        SENTRY_AGENT_HINTS = "0";
-      }
-      // cfg.query.settings;
+      environment = queryEnvironment;
       serviceConfig = hardening // {
         ExecStart = lib.getExe query;
         EnvironmentFile =
@@ -214,6 +216,37 @@ in
         MemoryMax = "2100M";
         CPUWeight = 50;
         TimeoutStopSec = "2min";
+      };
+    };
+
+    # POST /memtest on the query server drops memtest-request; this rebuilds every table into a scratch lake with the
+    # request's settings and writes the per-table peaks to memtest.log, which GET /memtest serves (CLAUDE.md).
+    systemd.paths.personal-data-memtest = {
+      wantedBy = [ "paths.target" ];
+      pathConfig.PathExists = "${dir}/query/memtest-request";
+    };
+    systemd.services.personal-data-memtest = {
+      description = "personal-data memory test of a full rebuild";
+      restartIfChanged = false;
+      environment = queryEnvironment // {
+        MEMTEST_DIR = "${dir}/query/memtest";
+        MEMTEST_REQUEST = "${dir}/query/memtest-request";
+        MEMTEST_LOG = "${dir}/query/memtest.log";
+        GITHUB_REPO = "knyghty/personal-data";
+      };
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        Restart = "no";
+        ExecStart = "${query}/bin/personal-data-memtest";
+        User = "personal-data-query";
+        Group = "personal-data-query";
+        SupplementaryGroups = [ "personal-data" ];
+        WorkingDirectory = "${dir}/query";
+        ReadWritePaths = [ "${dir}/query" ];
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        MemoryMax = "1500M";
+        TimeoutStartSec = "45min";
       };
     };
 

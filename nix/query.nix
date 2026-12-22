@@ -31,4 +31,7 @@ runCommand "personal-data-query"
     makeWrapper ${venv}/bin/python $out/bin/personal-data-query \
       --add-flags $out/share/personal-data-query/server.py \
       --set-default DUCKDB_EXTENSION_DIRECTORY ${extensions}
+    makeWrapper ${venv}/bin/python $out/bin/personal-data-memtest \
+      --add-flags $out/share/personal-data-query/memtest.py \
+      --set-default DUCKDB_EXTENSION_DIRECTORY ${extensions}
   ''

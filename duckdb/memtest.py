@@ -1,13 +1,28 @@
-# Run on the query server through `fly-ops memtest`: a full rebuild of every table into a scratch lake under
-# /data/memtest, which is deleted afterwards, to measure memory. Settings in the environment (DUCKDB_BUILD_*) apply.
-# Prints each process's memory, then the build's per-table peaks (build.py prints them), then the processes again.
-# With REF=<commit sha> in the environment, the build runs build.py and tables.sql from that commit of the repository
-# instead of the deployed ones, to measure a change before it is merged.
-# With COMPARE=1 it then says which tables hold other rows than the live lake's.
-# The job log is public, so of the build's output only the timing and peak lines and the names of failed tables pass.
+# A full rebuild of every table into a scratch lake, which is deleted afterwards, to measure memory. The host runs it
+# as personal-data-memtest.service when the query server's POST /memtest asks, and the memtest workflow prints the
+# result. The request file holds NAME=value pairs: DUCKDB_BUILD_* and the like apply to the build,
+# REF=<commit sha> runs build.py and tables.sql from that commit instead of the deployed ones, and COMPARE=1 then says
+# which tables hold other rows than the live lake's. Prints each process's memory, the build's per-table peaks (build.py
+# prints them) and the processes again. The workflow's log is public, so of the build's output only the timing and peak
+# lines and the names of failed tables pass.
 import os, re, shutil, subprocess, sys, time, urllib.request
 
-SCRATCH = "/data/memtest"
+SETTINGS = re.compile(r"(?:(?:DUCKDB_[A-Z_]+|REF|COMPARE)=[A-Za-z0-9.]+(?: |$))*")
+SCRATCH = os.environ.get("MEMTEST_DIR", "/data/memtest")
+ROOT = os.environ.get("RAW_ROOT", "/data")
+settings = ""
+if request := os.environ.get("MEMTEST_REQUEST"):
+    with open(request) as f:
+        settings = f.read().strip()
+    os.remove(request)
+if log := os.environ.get("MEMTEST_LOG"):
+    sys.stdout = open(log, "w", buffering=1)
+if not SETTINGS.fullmatch(settings):
+    print("settings must be NAME=value pairs: DUCKDB_*, REF or COMPARE\nmemtest done")
+    sys.exit(1)
+for pair in settings.split():
+    name, _, value = pair.partition("=")
+    os.environ[name] = value
 
 
 def processes() -> None:
@@ -69,7 +84,7 @@ env = dict(
     BUILD_PRINT_PEAK_MB=os.environ.get("BUILD_PRINT_PEAK_MB", "400"),
 )
 env.pop("BUILD_FAILURES", None)
-app = "/app"
+app = os.path.dirname(os.path.abspath(__file__))
 if ref := os.environ.get("REF"):
     if not re.fullmatch(r"[0-9a-f]{7,40}", ref):
         sys.exit("REF must be a commit sha")
@@ -87,7 +102,7 @@ PASS = re.compile(r"^  \d+s, peak \d+ MB: (merge )?[\w.]+$|^build peak \d+ MB$|^
 FAILED = re.compile(r"^([\w.]+): ((?:[A-Za-z]+ )*Error|[A-Za-z]+Exception)?")
 try:
     build = subprocess.Popen(
-        ["nice", "-n", "10", sys.executable, f"{app}/build.py"], cwd="/data", env=env,
+        ["nice", "-n", "10", sys.executable, f"{app}/build.py"], cwd=ROOT, env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
     for line in build.stderr:
@@ -106,5 +121,6 @@ try:
 finally:
     print(f"build exit {code} after {time.monotonic() - started:.0f}s")
     shutil.rmtree(SCRATCH, ignore_errors=True)
-print("after:")
-processes()
+    print("after:")
+    processes()
+    print("memtest done")

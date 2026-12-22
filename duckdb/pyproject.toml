@@ -9,6 +9,7 @@ dependencies = [
     "mcp==2.3.0",
     "numpy==2.5.5",
     "openpyxl==3.1.5",
+    "pyjwt[crypto]==2.15.1",
     "pypdf[crypto]==6.21.4",
     "pytz==2026.5",
     "sentry-sdk==2.77.0",
