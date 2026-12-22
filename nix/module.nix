@@ -328,6 +328,8 @@ in
     # The result lands in raw/backup/drill/ for the query server.
     systemd.services.personal-data-restore-drill = lib.mkIf cfg.backup.enable {
       description = "personal-data restore drill";
+      # A backup first, so the drill always has a fresh snapshot to restore, even right after a deploy.
+      wants = [ "restic-backups-personal-data.service" ];
       after = [ "restic-backups-personal-data.service" ];
       restartIfChanged = false;
       environment = {
