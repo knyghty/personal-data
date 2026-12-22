@@ -1,13 +1,14 @@
 # personal-data
 
-Raw personal data, append-only. A small Rust service (`collector/`) pulls or receives data from each source. It stores every batch as a new gzipped file under `raw/` in the Tigris bucket `personal-data-raw`. The query server (`duckdb/`) builds clean tables from the files into DuckLake and serves them to Claude over MCP.
+Raw personal data, append-only. A small Rust service (`collector/`) pulls or receives data from each source. It stores every batch as a new zstd-compressed file under `raw/` on scriptorium, a NixOS host in `knyghty/infra`. The query server (`duckdb/`) builds clean tables from the files into DuckLake and serves them to Claude over MCP.
 
 ## Layout
 
 ```
-raw/<source>/<type>/YYYY/MM/DD/<timestamp>[-suffix].json.gz   in the bucket
-collector/   the service (Rust, runs on Fly.io)
-duckdb/      the query server and the table definitions (Python, runs on Fly.io)
+raw/<source>/<type>/YYYY/MM/DD/<timestamp>[-suffix].json.zst   under /var/lib/personal-data on the host
+collector/   the service (Rust)
+duckdb/      the query server and the table definitions (Python)
+nix/         the NixOS module that runs both, its VM test and the backup and restore drill
 mac/         the Mac helper (Rust, runs on the Mac)
 ```
 
@@ -54,7 +55,7 @@ Sources and types:
 
 ## How it runs
 
-The collector is one Fly.io app (`glimmering-voice-610`) with a 1 GB volume for cursors and tokens. When the machine is idle, Fly stops it. When a request arrives, Fly starts it. A second, tiny scheduled machine calls `POST /admin/run` about once an hour. That run pulls every source and takes the daily snapshots once a day. Cursors move only after a successful upload, so the next run pulls a missed hour. During a run, after each upload, the collector calls the query server's `POST /<token>/ingest` with the new paths (`INGEST_URL`). Files pushed between runs (screen time, Apple Health, webhooks) are queued and named in the next run's call instead, because every ingest call wakes the query server for a build of several minutes. If the collector stops first, the queue is lost, but the query server lists the bucket on its first build after a start. Set `INGEST_EVERY_SAVE` to call ingest for every file again. With `RAW_ROOT` set, the collector writes to that local directory instead of the bucket: JSON as `<path>.zst` (zstd level 19), other files as they are, each through `incoming/` beside `raw/` and renamed into place.
+Both services run on scriptorium as systemd units from `nix/module.nix` (`services.personal-data`), which `knyghty/infra` imports as a flake input. Caddy serves the collector at `collector.carrick.eu` and the query server at `data.carrick.eu`. A timer calls the collector's `POST /admin/run` at :23 each hour. That run pulls every source and takes the daily snapshots once a day. Cursors move only after a file is stored, so the next run pulls a missed hour. After each run the collector calls the query server's `POST /<token>/ingest` with the new paths (`INGEST_URL`), and the query server builds the tables that read them. Files pushed between runs (screen time, Apple Health, webhooks) are named in the next run's call. Set `INGEST_EVERY_SAVE` to call ingest for every file. The collector writes under `RAW_ROOT`: JSON as `<path>.zst` (zstd level 19), other files as they are, each through `incoming/` beside `raw/` and renamed into place. restic backs `raw/`, the collector's state, the passkeys and the query log up to Backblaze B2 every hour at :50, and a nightly drill restores a day from the newest snapshot and compares it with the live files (`raw/backup/drill/`).
 
 Endpoints:
 
@@ -79,74 +80,20 @@ Endpoints:
 
 ## Setup
 
-Install `flyctl`, `gh` and the Rust toolchain. Then:
+The host config is in `knyghty/infra` (`hosts/scriptorium/default.nix`). Secrets are sops files there: the collector's and the query server's environment files, the connector token (`secrets/scriptorium.personal-data-token.yaml`, `MCP_TOKEN` and the collector's `INGEST_URL`) and the backup's B2 key and restic password. To add a secret for a source, add it to the collector's environment file with `sops` and deploy. Plain settings (user names, query ids) go in the collector's `environment` in `nix/module.nix`.
 
-1. Create the app and volume. The app name is generic on purpose.
+A new host needs `collector/state.json` (tokens and cursors) and `query/passkeys.json` from a backup before the collector starts; `raw/` comes back from the same backup, and the tables are rebuilt from it.
 
-   ```sh
-   cd collector
-   fly apps create --generate-name -o personal
-   fly volumes create data --size 1 -r ams -a <app>
-   ```
+Run the collector locally with the same environment variables and `cargo run` inside `collector/`. Set `STATE_PATH` to a local file and `RAW_ROOT` to a scratch directory.
 
-   Put the app name and `https://<app>.fly.dev` in `fly.toml` (`app`, `PUBLIC_URL`).
+### Deploy
 
-2. Create the bucket. This sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION` and `BUCKET_NAME` on the app:
-
-   ```sh
-   fly storage create -n personal-data-raw -a <app>
-   ```
-
-   Create a fine-grained GitHub token for this repo only, with Contents read and Issues read and write. The collector reads `duckdb/watchlist.json` and opens issues for failures with it. Generate random secrets for the admin and push endpoints. Set all secrets:
-
-   ```sh
-   fly secrets set GITHUB_TOKEN=... ADMIN_SECRET=... APPLE_HEALTH_SECRET=... SCREEN_TIME_SECRET=... NETWORK_SECRET=... \
-     HA_TOKEN=... WITHINGS_CLIENT_ID=... WITHINGS_CLIENT_SECRET=... BUNQ_API_KEY=... \
-     STEAM_API_KEY=... LASTFM_API_KEY=... GITHUB_ACTIVITY_TOKEN=...
-   ```
-
-3. Deploy:
-
-   ```sh
-   fly deploy --ha=false
-   ```
-
-4. Create the hourly trigger once. It is a separate machine that only calls the app:
-
-   ```sh
-   fly machine run curlimages/curl -a <app> --schedule hourly --vm-memory 256 --restart no \
-     -- curl -fsS --max-time 3000 -X POST -H "Authorization: Bearer <ADMIN_SECRET>" https://<app>.fly.dev/admin/run
-   ```
-
-   Later `fly deploy` runs update only the app machine. The trigger keeps working.
-
-5. Check:
-
-   ```sh
-   curl https://<app>.fly.dev/health
-   curl -X POST -H "Authorization: Bearer <ADMIN_SECRET>" https://<app>.fly.dev/admin/run
-   fly logs -a <app>
-   ```
-
-Run the service locally with the same environment variables and `cargo run` inside `collector/`. Set `STATE_PATH` to a local file. Local runs store files in the real bucket.
-
-### Deploy from GitHub
-
-Every push to `main` that touches `collector/` runs `.github/workflows/collector.yml`. It runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc` with `RUSTDOCFLAGS=-D warnings` and `cargo test`, then deploys with `flyctl deploy --remote-only`. `collector/Cargo.toml` turns on every stable rustc, clippy and rustdoc lint, the restriction group included, and forbids `unsafe`. Nothing is allowed back, so any warning fails the build. The `?` operator is one of the banned items, so the code uses the `tri!` macro from `src/tri.rs` instead. `mac/` has the same lints, and a push that touches it runs `.github/workflows/mac.yml` on a macOS runner with the same checks and no deploy. After the deploy it calls `POST /admin/run`. If any source failed, the workflow fails. Pull requests run only the tests. Data commits under `raw/` do not start the workflow.
-
-The workflow needs two repository secrets. Create them once:
-
-```sh
-fly tokens create deploy -a <app> -x 8760h | gh secret set FLY_API_TOKEN -R knyghty/personal-data
-gh secret set ADMIN_SECRET -R knyghty/personal-data
-```
-
-The deploy token expires after a year. When the deploy job starts failing with an authentication error, create a new one.
+A merge to `main` deploys nothing by itself. Run `nix flake update personal-data` in `knyghty/infra` and merge that; infra's CI deploys every host with deploy-rs, in about 25 minutes. `.github/workflows/collector.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc` with `RUSTDOCFLAGS=-D warnings` and `cargo test`. `collector/Cargo.toml` turns on every stable rustc, clippy and rustdoc lint, the restriction group included, and forbids `unsafe`. Nothing is allowed back, so any warning fails the build. The `?` operator is one of the banned items, so the code uses the `tri!` macro from `src/tri.rs` instead. `mac/` has the same lints, checked by `.github/workflows/mac.yml` on a macOS runner. `.github/workflows/nix.yml` runs `nix flake check`, which builds both services and runs the VM test in `nix/test.nix`.
 
 ### Withings
 
 1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://collector.carrick.eu/withings/callback`. The notification callback is registered by the collector itself.
-2. Put the client id and secret in `fly secrets`.
+2. Add the client id and secret to the collector's environment file.
 3. Open `https://collector.carrick.eu/withings/auth?key=<ADMIN_SECRET>` in a browser and approve all scopes. The callback stores the tokens on the volume and subscribes to notifications.
 4. The next run pulls the full history of measures, activity, workouts and sleep summaries. Per-minute sleep, intraday activity and ECG are pulled from `WITHINGS_BACKFILL_FROM` (`YYYY-MM-DD`, default one year back). Each run pulls 200 days, in commits of 20 days.
 
@@ -197,12 +144,7 @@ The helper needs Full Disk Access for knowledgeC, Biome, Safari and Messages. Wi
 
 Install:
 
-1. Generate a secret and set it on the collector:
-
-   ```sh
-   SCREEN_TIME_SECRET=$(openssl rand -hex 32)
-   fly secrets set -a glimmering-voice-610 SCREEN_TIME_SECRET=$SCREEN_TIME_SECRET
-   ```
+1. Generate a secret (`openssl rand -hex 32`) and add it as `SCREEN_TIME_SECRET` to the collector's environment file.
 
 2. Create the signing certificate once. OpenSSL 3 needs `-legacy` for the keychain to read the bundle:
 
@@ -263,7 +205,7 @@ The first run reads all Claude Code logs, 64 MB of them per run, and browser his
 
 The collector talks to Home Assistant over Tailscale Funnel with a long-lived access token.
 
-1. Install the Tailscale add-on. In the Tailscale admin console enable MagicDNS and HTTPS certificates, and add the `funnel` node attribute to the policy. In the add-on set `share_homeassistant: true`. Home Assistant becomes reachable at `https://homeassistant.<tailnet>.ts.net`. Put that in `HA_URL` in `fly.toml`.
+1. Install the Tailscale add-on. In the Tailscale admin console enable MagicDNS and HTTPS certificates, and add the `funnel` node attribute to the policy. In the add-on set `share_homeassistant: true`. Home Assistant becomes reachable at `https://homeassistant.<tailnet>.ts.net`. Put that in `HA_URL` in the collector's `environment` in `nix/module.nix`.
 2. Under System, Network in the Home Assistant UI, enable Trust X-Forwarded-For and add `127.0.0.1` to trusted proxies. Restart Home Assistant.
 3. Create a long-lived access token under Profile, Security and set it as `HA_TOKEN`.
 4. Set `HA_LOCATION_ENTITY` to the phone's `device_tracker` entity. The weather module uses its coordinates.
@@ -288,7 +230,7 @@ The script keeps its AdGuard cursor in `personal_data_network_state.json` next t
 
 Install:
 
-1. Generate a secret and set it on the collector: `fly secrets set -a glimmering-voice-610 NETWORK_SECRET=$(openssl rand -hex 32)`.
+1. Generate a secret and set it on the collector: add `NETWORK_SECRET=$(openssl rand -hex 32)` to the collector's environment file.
 2. In the UniFi controller create a local admin with the read-only role for the script.
 3. Copy `pi/push_network.py` to `/config/custom_templates/` on the Pi (that folder is not served over HTTP, unlike `www/`) with `personal_data_network.json` next to it:
 
@@ -351,7 +293,7 @@ Expected volume: about 55 MB per year, and about 130 MB once for the backfill.
 
 ### bunq
 
-1. In the bunq app open Settings, Developers, API keys and add a key. Choose Allow All IP Addresses, because Fly machines have no fixed address.
+1. In the bunq app open Settings, Developers, API keys and add a key. Choose Allow All IP Addresses, so the key keeps working if the host's address changes.
 2. Set it as `BUNQ_API_KEY`.
 3. A business account is a separate bunq user. Switch to the business profile, create a key there and set it as `BUNQ_BUSINESS_API_KEY`. It gets its own files under `raw/bunq_business/`, its own state and its own callback at `/bunq_business/notify/<token>`.
 
@@ -375,7 +317,7 @@ cd collector && BUNQ_SANDBOX_KEY=sandbox_... cargo test live_sandbox -- --ignore
 ### Steam
 
 1. Create a Web API key at https://steamcommunity.com/dev/apikey and set it as `STEAM_API_KEY`.
-2. Put the 64-bit SteamID in `STEAM_ID` in `fly.toml`.
+2. Put the 64-bit SteamID in `STEAM_ID` in the collector's `environment` in `nix/module.nix`.
 3. Under Edit Profile, Privacy Settings, set My profile, Game details and Friends List to Public. With game details private, playtime and achievements come back empty.
 
 Each run stores the player summary (`personastate`, current `gameid`), so every file is one sample of what Steam showed as running. It stores `GetRecentlyPlayedGames` when it changed, so the difference in `playtime_forever` between two files is the playtime of that hour. It pulls `GetOwnedGames` and fetches achievements, with English names, for every game with stats whose playtime moved since its last pull. The first run backfills all played games, 100 per run. An achievement file is committed only when the reply changed, which means a new unlock. The daily job stores owned games with extended app info only when a game was added or removed, so playtime history comes from `recently_played`. It also stores badges with level and XP, community badge progress, friends, bans, groups and the wishlist, each only when changed.
@@ -391,7 +333,7 @@ The `lastfm` source stores the music the owner plays in Apple Music, which a scr
 1. Create a Last.fm account and install a scrobbler for Apple Music on the iPhone or Mac, signed in to that account.
 2. Under Settings, Privacy, turn off Hide recent listening information. With it on, the API returns no recent tracks.
 3. Create an API account at https://www.last.fm/api/account/create and set its API key as `LASTFM_API_KEY`. The shared secret is not needed.
-4. Put the user name in `LASTFM_USER` in `fly.toml`. Without either, the source is skipped.
+4. Put the user name in `LASTFM_USER` in the collector's `environment` in `nix/module.nix`. Without either, the source is skipped.
 
 The first runs backfill the whole history from `user.getRecentTracks` (`extended=1`, 200 per page) into `recent_tracks`, oldest page first, 50 requests per run, and resume from the cursor. Each page is stored verbatim and named by its oldest scrobble.
 
@@ -406,7 +348,7 @@ Since 1 December 2026 Last.fm serves read methods only to API keys whose account
 The `listenbrainz` source stores the plays a scrobbler sends to ListenBrainz, which replaced Last.fm when Last.fm started requiring Pro to read scrobbles.
 
 1. Create an account at https://listenbrainz.org and point a scrobbler at it (one with ListenBrainz support, or a Last.fm-compatible one set to ListenBrainz's endpoint with the user token from https://listenbrainz.org/settings/).
-2. Put the user name in `LISTENBRAINZ_USER` in `fly.toml`. Without it, the source is skipped. Listens are public, so no token is needed; `LISTENBRAINZ_TOKEN` as a secret only raises the rate limit.
+2. Put the user name in `LISTENBRAINZ_USER` in the collector's `environment` in `nix/module.nix`. Without it, the source is skipped. Listens are public, so no token is needed; `LISTENBRAINZ_TOKEN` as a secret only raises the rate limit.
 
 The first runs backfill the whole history from `/1/user/<user>/listens` (1000 per page), newest page first, 50 requests per run, into `listens`, each page verbatim and named by its oldest listen; `listenbrainz/cursor` in the state is where the next run continues. Each hourly run then reads again from 14 days before the newest stored listen and commits only listens not stored before into `listen`, a list of the new listens with the request and their count in `request`. Listens are keyed on their time and `recording_msid`. 5xx replies and the API's browser-check page are retried, each retry on a new connection; a 429 ends the run and keeps what it committed.
 
@@ -416,7 +358,7 @@ Expected volume: about 1 KB per scrobble, so roughly 10 to 20 MB per year, plus 
 
 ### GitHub
 
-The `github` source records the activity of `GITHUB_USER` (set in `fly.toml`), as a rough log of working hours. It is not the `GITHUB_TOKEN` client that commits here.
+The `github` source records the activity of `GITHUB_USER` (set in the collector's `environment` in `nix/module.nix`), as a rough log of working hours. It is not the `GITHUB_TOKEN` client that commits here.
 
 1. Create a fine-grained token owned by the user, for all of the user's repos, with read access to contents, issues, pull requests and discussions, and to the account's starring, followers and gists.
 2. Set it as `GITHUB_ACTIVITY_TOKEN`. Without it, or without `GITHUB_USER`, the source is skipped.
@@ -434,10 +376,10 @@ The fine-grained token cannot read other people's private repos, so work there a
 ### Calendar
 
 1. Copy the secret ICS link of each calendar. In Proton Calendar, open the calendar's settings, then Share with anyone, Full view. `webcal://` links work too.
-2. Set them as one secret, a JSON object of calendar name to link and redaction:
+2. Add them to the collector's environment file as one secret, a JSON object of calendar name to link and redaction:
 
    ```sh
-   fly secrets set CALENDARS='{"personal": {"url": "https://calendar.proton.me/api/calendar/v1/url/...", "redact": false}, "work": {"url": "https://...", "redact": true}}'
+   CALENDARS='{"personal": {"url": "https://calendar.proton.me/api/calendar/v1/url/...", "redact": false}, "work": {"url": "https://...", "redact": true}}'
    ```
 
    Without it the source is skipped. The name becomes the folder under `raw/calendar/`. `redact` defaults to false.
@@ -472,7 +414,7 @@ Expected volume: a few KB per receipt, so a few MB per year.
 The `youtube` source looks up every YouTube video in the browser history of screen time pushes with `videos.list`. The ingest queues new video ids in `youtube/pending`, and each hourly run asks for up to 1,000, 50 per request, with every free part. A video the API does not return, deleted or private, is still marked seen in `youtube/seen` and not asked again.
 
 1. In Google Cloud, create a project, enable YouTube Data API v3 and create an API key. No billing account is needed.
-2. `fly secrets set -a glimmering-voice-610 YOUTUBE_API_KEY=...`
+2. add `YOUTUBE_API_KEY=...` to the collector's environment file
 
 The key is sent in the `x-goog-api-key` header, so it never appears in stored requests. The API allows 10,000 units a day and a request costs one. To look up videos pushed before the source existed, put their ids in `youtube/pending` through `PUT /admin/state`.
 
@@ -511,10 +453,10 @@ Expected volume: a few KB per day, plus the history once.
 
 The `ibkr` source pulls the owner's Interactive Brokers accounts through IBKR's official [Flex Web Service](https://www.interactivebrokers.com/docs/web-api/flex-web-service/introduction) (v3). It is the only unattended API IBKR offers individual accounts: the Web API's OAuth is for advisors and businesses.
 
-1. In the IBKR portal, under Performance & Reports, Flex Queries, create an Activity Flex Query with every account selected, the sections wanted (all of them, with Select All fields), format XML, dates `yyyyMMdd`, times `HHmmss`, separator `;`. Put its Query ID in `IBKR_FLEX_QUERY_ID` in `collector/fly.toml`.
-2. Under Flex Web Service Configuration, turn the service on and generate a token (valid up to a year, no IP restriction, since Fly's addresses change). Set it as the `IBKR_FLEX_TOKEN` secret. When it expires the run fails with code 1012: generate a new one.
+1. In the IBKR portal, under Performance & Reports, Flex Queries, create an Activity Flex Query with every account selected, the sections wanted (all of them, with Select All fields), format XML, dates `yyyyMMdd`, times `HHmmss`, separator `;`. Put its Query ID in `IBKR_FLEX_QUERY_ID` in the collector's `environment` in `nix/module.nix`.
+2. Under Flex Web Service Configuration, turn the service on and generate a token (valid up to a year, no IP restriction). Set it as the `IBKR_FLEX_TOKEN` secret. When it expires the run fails with code 1012: generate a new one.
 
-Each daily run fetches from a week before the last run to yesterday, in windows of 92 days, and backfills eight windows a run back to the account's opening date. The report is stored as JSON, `{statements: [{accountId, ..., sections: {Section: [{_tag, attributes}]}}]}`; `ibkr_row` holds every row and the other `ibkr_` tables the main sections. The token never reaches the bucket, the logs or the issues.
+Each daily run fetches from a week before the last run to yesterday, in windows of 92 days, and backfills eight windows a run back to the account's opening date. The report is stored as JSON, `{statements: [{accountId, ..., sections: {Section: [{_tag, attributes}]}}]}`; `ibkr_row` holds every row and the other `ibkr_` tables the main sections. The token never reaches the raw files, the logs or the issues.
 
 ### KNMI
 
@@ -550,7 +492,7 @@ Expected volume: the first export of an account used since 2007 is about 75 MB; 
 The `gmail` source stores the mail of the owner's Gmail accounts as metadata: the From, To, Cc, Subject, Date, List-Id and Message-ID headers, the labels, the size and the thread, as the [Gmail API](https://developers.google.com/gmail/api) returns them with `format=metadata`. Google's snippet, the first words of the body, is removed before the commit. Whole messages, bodies and attachments included, are stored only when the sender is in `GMAIL_FULL_SENDERS`, a comma-separated list of addresses or domains (a domain matches its subdomains): shops, railways and parcel services whose mail is a receipt or a ticket. Mail from anyone else never leaves Google as more than its headers.
 
 1. In the Google Cloud project of the `google` source, enable the Gmail API and add `https://collector.carrick.eu/gmail/callback` to the redirect URIs of the OAuth client. The same `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` serve both sources.
-2. `fly secrets set GMAIL_FULL_SENDERS=thuisbezorgd.nl,amazon.nl,ns.nl`, or leave it unset for metadata only.
+2. add `GMAIL_FULL_SENDERS=thuisbezorgd.nl,amazon.nl,ns.nl` to the collector's environment file, or leave it unset for metadata only.
 3. Open `https://collector.carrick.eu/gmail/auth?key=<ADMIN_SECRET>&account=<label>` and approve, once per account. The label becomes the folder under `raw/gmail/`.
 
 The mail scope is one Google calls restricted. An unverified app in production may be refused it; then keep the app in Testing with the account as a test user, where access lasts 7 days. A day before access ends, the run fails with the link to approve again, which opens the usual issue. Approving again starts the mailbox walk over, so the first files after it repeat older mail; the tables keep one copy per message.
@@ -564,7 +506,7 @@ Expected volume: about 2 KB per message as metadata, so a few MB a month for a b
 The `moneybird` source stores the bookkeeping of the owner's business from the [Moneybird API](https://developer.moneybird.com), for every administration the token can see.
 
 1. In Moneybird, open the user menu, Applications, and create a new application of the personal token type, read-only, with the sales invoices, documents, contacts, bank, time entries and settings scopes.
-2. `fly secrets set MONEYBIRD_TOKEN=...`. Without it the source is skipped.
+2. add `MONEYBIRD_TOKEN=...` to the collector's environment file. Without it the source is skipped.
 
 Sales invoices, purchase invoices, receipts, general journal documents, contacts and financial mutations have a synchronization endpoint that lists the id and version of every item in one request. The collector keeps the versions in its state and fetches only new or changed items, one request each, as one file per resource and run. An edited invoice is stored again, and a deleted one drops out of the state but keeps its files. The API also returns 100 items per request on a POST to the same endpoint, but a read-only token refuses every POST. Time entries have no synchronization, so each run pages the whole period and stores the entries whose `updated_at` changed, as a list. The period runs from the administration's first bookkeeping year, at most nine years back because the API allows ten. The daily job stores the administrations, ledger accounts, projects, products, tax rates, financial accounts and recurring invoices, each only when changed.
 
@@ -574,11 +516,11 @@ Expected volume: a few KB per invoice or mutation, so a few MB per year.
 
 ### Offers
 
-The `offers` source stores the weekly offers of the shops the owner buys from. When an item on his watch list goes on offer, it sends a Home Assistant notification. Supermarkets come from the [PrijsProfeet API](https://github.com/PrijsProfeet/supermarkt-api), a free JSON API over the flyers of Albert Heijn, Jumbo, Dirk, Aldi, Plus and others. It is refreshed nightly. Each offer carries the webshop id, EAN, category, Nutri-Score and the mechanic. Drugstores are not in it. Kruidvat and Etos come from the offer list pages of folderz.nl: the offer id, name, prices, days left and folderz's own quality rating. Folderz answers requests from Fly with an AWS WAF bot challenge and an empty body, but serves the home connection. So `pi/push_offers.py` on the Home Assistant Pi reads and parses the pages. It POSTs one JSON list per store to `/offers/folderz?store=<store>`, with the network push's secret as bearer. The kruidvat.nl site refuses requests that do not come from a browser, so it is not used.
+The `offers` source stores the weekly offers of the shops the owner buys from. When an item on his watch list goes on offer, it sends a Home Assistant notification. Supermarkets come from the [PrijsProfeet API](https://github.com/PrijsProfeet/supermarkt-api), a free JSON API over the flyers of Albert Heijn, Jumbo, Dirk, Aldi, Plus and others. It is refreshed nightly. Each offer carries the webshop id, EAN, category, Nutri-Score and the mechanic. Drugstores are not in it. Kruidvat and Etos come from the offer list pages of folderz.nl: the offer id, name, prices, days left and folderz's own quality rating. Folderz answered requests from Fly with an AWS WAF bot challenge and an empty body, but serves the home connection. So `pi/push_offers.py` on the Home Assistant Pi reads and parses the pages. It POSTs one JSON list per store to `/offers/folderz?store=<store>`, with the network push's secret as bearer. The kruidvat.nl site refuses requests that do not come from a browser, so it is not used.
 
 1. `OFFERS_PRIJSPROFEET` lists the PrijsProfeet retailer keys, default `albert_heijn,dirk`. Empty turns the supermarket pull off.
-2. Optional: request a free key at `https://www.prijsprofeet.nl/api#gratis-key` (email, click the link) and `fly secrets set PRIJSPROFEET_KEY=...`. Without it the public limit of 30 requests a minute applies and a run takes about two minutes longer. The free tier asks for a "data by PrijsProfeet" link wherever the data is shown. The Offers dashboard carries one.
-3. `fly secrets set HA_NOTIFY=mobile_app_<phone>`, the notify service that gets the alerts. Needs `HA_URL` and `HA_TOKEN`. Unset sends none.
+2. Optional: request a free key at `https://www.prijsprofeet.nl/api#gratis-key` (email, click the link) and add `PRIJSPROFEET_KEY=...` to the collector's environment file. Without it the public limit of 30 requests a minute applies and a run takes about two minutes longer. The free tier asks for a "data by PrijsProfeet" link wherever the data is shown. The Offers dashboard carries one.
+3. add `HA_NOTIFY=mobile_app_<phone>` to the collector's environment file, the notify service that gets the alerts. Needs `HA_URL` and `HA_TOKEN`. Unset sends none.
 4. Copy `pi/push_offers.py` to `/config/custom_templates/` on the Pi, next to `personal_data_network.json`, which gives it the collector URL and secret. The stores default to Kruidvat and Etos. A `personal_data_offers.json` next to it with `{"stores": ["kruidvat", "etos"]}` overrides them. Add `push_offers: python3 /config/custom_templates/push_offers.py --detach` under `shell_command`, reload it, and create an automation that calls it once a day. The `--detach` flag forks the script, because Home Assistant kills a shell command after 60 seconds and a run takes longer. The script logs one line per store to `personal_data_offers.log`.
 
 The watch list is `duckdb/watchlist.json`, one entry per item. An entry has a `label` and a case-insensitive regex `pattern` over the offer name. An optional `exclude` regex rules a matching offer out, for example kids' vitamins. It names the `stores` it applies to (`null` for all) and a `till` regex. The `till` regex matches the Albert Heijn till name in receipts and gives the usual price in the `watched_offer` table. Edit the file and push. The collector reads it from the repo on every run that has new offers.
@@ -608,11 +550,7 @@ The `ing` source reads the ING current account the mortgage is paid from through
 
 1. Sign up at Enable Banking and register a production application in its control panel. Let it generate the private key, which downloads as `<application id>.pem`. Add `https://collector.carrick.eu/ing/callback` as a redirect URL.
 2. Activate the application by linking your own ING account in the control panel. Without a contract, an application only reaches the accounts linked this way.
-3. Set the secrets. The key may be set with real line breaks or with `\n`:
-
-   ```sh
-   fly secrets set -a glimmering-voice-610 ENABLE_BANKING_APP_ID=<application id> ENABLE_BANKING_KEY="$(cat <application id>.pem)"
-   ```
+3. Add `ENABLE_BANKING_APP_ID=<application id>` and `ENABLE_BANKING_KEY=<the .pem, with \n for line breaks>` to the collector's environment file.
 
 4. Open `https://collector.carrick.eu/ing/auth?key=<ADMIN_SECRET>`, approve in ING, and wait for `ING linked`. The callback pulls up to two years of history at once, while the approval is fresh; if ING refuses that, 89 days.
 
@@ -620,24 +558,18 @@ Later runs pull the balances and the last seven days of transactions at most eve
 
 ### Fly usage
 
-The `fly` source records what the pipeline's own Fly machines cost. Each hourly run stores, for the six whole hours before it, which minutes each machine of `FLY_APPS` (default: the collector and the query server) was up, from Fly's managed Prometheus (`fly_instance_up`), with each app's machine sizes and volumes from the Machines API: `raw/fly/usage/<time>.json`. The query server builds `fly_machine_hour`, `fly_volume_day` and `fly_cost_day` from it, with costs at Fly's list prices. It needs a read-only token for the organization:
-
-```sh
-fly secrets set -a glimmering-voice-610 FLY_METRICS_TOKEN="$(fly tokens create readonly personal)"
-```
-
-Without the token the source does nothing. `FLY_ORG` changes the organization (default `personal`).
+Until 22 December 2026 the pipeline ran on Fly.io, and the `fly` source recorded what its machines cost: `raw/fly/usage/`, built into `fly_machine_hour`, `fly_volume_day` and `fly_cost_day`. The apps are gone; the source does nothing without `FLY_METRICS_TOKEN`, and the tables keep the history.
 
 ### Monitoring
 
 Sentry's free plan covers this: 5k errors a month, one cron monitor and email alerts.
 
 1. Create a Sentry project of type Rust and copy its DSN. This repo reports to the project `personal-data`.
-2. Set it as a secret: `fly secrets set SENTRY_DSN=...`
+2. Add `SENTRY_DSN=...` to both environment files.
 
 Every logged error becomes a Sentry issue, with the warnings before it as breadcrumbs. Each run sends a check-in to the cron monitor `hourly-run`, which the first run creates. If a run fails, is missed for 30 minutes or takes over 55 minutes, Sentry opens an issue and emails you. If the `personal-data-sync-health` automation or the Health Push app (`healthpush`) pushed nothing for 16 hours after its first push, the Apple Health source fails, and the first such run sends a notification to the phone through `HA_NOTIFY` saying which app to open. The `query_server` job reads the query server's `/<token>/status` every hour. It fails if a query cannot read the catalog, a build runs over 30 minutes, or no build succeeded for 3 hours, and names the tables the last build failed. Without `SENTRY_DSN` all of this is off.
 
-Both apps also send traces to Sentry Performance. The collector sends one transaction per run, with a span per source's hourly and daily job, the save calls and the ingest call, and one per push from a device. The query server (with its own `SENTRY_DSN` secret, the same DSN) sends one transaction per MCP tool call, with the catalog attach and the query as spans, one per build with the download, the bucket listing and `build.py` (which continues the trace with a span per table), and a `cold start` transaction on every wake, from the machine's boot to the server being ready. MCP requests that call no tool and `/health` are not sent. The MCP token is scrubbed from every event.
+Both apps also send traces to Sentry Performance. The collector sends one transaction per run, with a span per source's hourly and daily job, the save calls and the ingest call, and one per push from a device. The query server (the same DSN) sends one transaction per MCP tool call, with the catalog attach and the query as spans, one per build with `build.py` (which continues the trace with a span per table). MCP requests that call no tool and `/health` are not sent. The MCP token is scrubbed from every event.
 
 Every stored batch records when its source last stored a file, under `last_saved/<source>` in the state. Each run then checks the sources that store on a steady cadence against how long they may normally stay quiet: 3 hours for Home Assistant, weather, radar and the Pi's network push, 12 for Luchtmeetnet and water, 24 for the Mac's screen time push, 36 for Withings, and 48 for bunq, offers and the daily KNMI and earthquake pulls. A source past its limit fails its `freshness` job, which is reported like any other job but does not make the run answer 500. This catches a phone, Mac or Pi that stops pushing, and a pull that succeeds but stores nothing. Sources that store only on change are not checked. The limits are `LIMITS` in `collector/src/freshness.rs`.
 
@@ -645,27 +577,25 @@ Every stored batch records when its source last stored a file, under `last_saved
 
 When a job fails on two runs in a row, the run reports it to Sentry as the issue `Collector: <source> <job> failed` (`<job>` is `hourly`, `daily` or `freshness`), with the error text. Every later failed run of the same job adds an event to that issue. A single failed run only logs a warning and answers 500. Upstream APIs time out or answer 5xx for an hour now and then, and the next run picks up where the cursor stayed. The count is kept in the state under `failures/<source>/<job>` and forgotten on success. The cron check-in fails on the same rule, but only for failures a deploy or code change can fix: a phone that stopped pushing, stale data and IBKR settings only the owner can change get their own issue and leave the check-in green. Each run's failed jobs, with streak and error, are kept under `last_run`, and every payload the collector sends the fixer ends with them as a `Collector state` block, so the fixer knows what failed without a Sentry login or the admin secret. Failures do not go to GitHub, because the repo is public and error text can quote API replies.
 
-On the second failure in a row, the collector also fires the cloud Claude routine `fix-collector-failure` through its API trigger. The payload holds the source, the job and the error. The routine reproduces the failure with `cargo test` where it can. It commits a fix to `main` and waits for the deploy workflow and its smoke run. If the cause is not in the code, for example a revoked Withings token, it changes nothing and sends a push notification with the diagnosis. It never touches secrets or `fly.toml`. Its prompt is in `collector/routine-prompt.md`.
+On the second failure in a row, the collector also fires the cloud Claude routine `fix-collector-failure` through its API trigger. The payload holds the source, the job and the error. The routine reproduces the failure with `cargo test` where it can. It commits a fix to `main` and waits for the deploy workflow and its smoke run. If the cause is not in the code, for example a revoked Withings token, it changes nothing and sends a push notification with the diagnosis. It never touches secrets. Its prompt is in `collector/routine-prompt.md`.
 
 To connect the routine, open it at https://claude.ai/code/routines, add an API trigger, copy the URL and generate a token, then set both as secrets:
 
-```sh
-fly secrets set ROUTINE_FIRE_URL=https://api.anthropic.com/v1/claude_code/routines/<id>/fire ROUTINE_TOKEN=...
-```
+Add `ROUTINE_FIRE_URL=https://api.anthropic.com/v1/claude_code/routines/<id>/fire` and `ROUTINE_TOKEN=...` to the collector's environment file.
 
 Without these two secrets the collector only reports to Sentry.
 
-Failed GitHub Actions runs start the same routine. The `ci-failure` workflow runs after every completed run of `collector`, `query-server`, `mac`, `fly-ops` and `ci-drill`, on `main` and on pull requests from this repo. On a failure it posts the workflow, branch, run link, commit and failed jobs and steps (no log text) to the collector's `POST /admin/fixer` with the `ADMIN_SECRET`, which fires the routine at most once an hour per workflow and branch. To test the path end to end, start `ci-drill`, which fails on purpose: `gh api -X POST repos/knyghty/personal-data/actions/workflows/ci-drill.yml/dispatches -f ref=main`. The routine answers a drill with a push notification only. A new workflow file must be added to the `workflows:` list in `ci-failure.yml` to be covered.
+Failed GitHub Actions runs start the same routine. The `ci-failure` workflow runs after every completed run of `collector`, `query-server`, `mac`, `nix` and `ci-drill`, on `main` and on pull requests from this repo. On a failure it posts the workflow, branch, run link, commit and failed jobs and steps (no log text) to the collector's `POST /admin/fixer` with the `ADMIN_SECRET`, which fires the routine at most once an hour per workflow and branch. To test the path end to end, start `ci-drill`, which fails on purpose: `gh api -X POST repos/knyghty/personal-data/actions/workflows/ci-drill.yml/dispatches -f ref=main`. The routine answers a drill with a push notification only. A new workflow file must be added to the `workflows:` list in `ci-failure.yml` to be covered.
 
 Sentry alerts reach the same routine, so it also hears about what is not a collector job: a missed or failed `hourly-run` check-in, an error logged outside a job, the deploy's smoke check, or a metric alert. The collector's `/sentry/alert` endpoint takes the alert rule action of a Sentry internal integration, checks its signature and fires the routine with the alert's title, message and link. It skips issues titled `Collector: ...`, which the run has already handed over. To connect it:
 
 1. In Sentry, open Settings > Developer Settings > Custom Integrations > Create New Integration > Internal Integration. Name it `Claude fixer`, set the webhook URL to `https://collector.carrick.eu/sentry/alert`, turn on **Alert Rule Action**, give Issue & Event read access, and leave every webhook box unchecked. Save and copy the **Client Secret**.
-2. `fly secrets set -a glimmering-voice-610 SENTRY_CLIENT_SECRET=...`
+2. Add `SENTRY_CLIENT_SECRET=...` to the collector's environment file.
 3. In the alert rule for new and regressed issues in `personal-data`, add the action **Send a notification via Claude fixer** next to the email.
 
 Without `SENTRY_CLIENT_SECRET` the endpoint answers 404.
 
-The routine has no Fly token. For a stopped, crashed or undersized machine or a bad release it starts the `fly-ops` workflow, which runs one of a fixed set of `fly` operations (status, start, restart, memory, vm size, rollback) on either app with the deploy tokens in the repo's `production` environment. The repo is public and so are its job logs, so the workflow never runs `fly logs`.
+The routine has no access to the host. For a service that is down it reports what it found with a push notification.
 
 ## Overlap between sources
 
@@ -680,58 +610,30 @@ The raw files keep every copy, because the sources disagree in detail and timing
 
 1. Add `collector/src/sources/<name>.rs` with a struct that implements `Source`: `name()`, and any of `router()` for inbound endpoints, `hourly()` and `daily()`.
 2. Build files with `storage::path(...)` and `storage::envelope(...)`, store them with `app.save(...)`, and store cursors with `app.store.set(...)` after the save. Store only records that are new or changed since the last file. Use a cursor, an id set or a hash of the response without its fetch time, as the calendar, Steam and Moneybird sources do.
-3. Add the struct to `all()` in `collector/src/sources/mod.rs` and any secrets to `fly secrets`.
+3. Add the struct to `all()` in `collector/src/sources/mod.rs` and any secrets to the collector's environment file in `knyghty/infra`.
 
 ## Query with DuckDB
 
-`duckdb/tables.sql` defines clean, deduplicated tables, each with a comment that describes it. `duckdb/build.py` builds them into DuckLake: a SQLite catalog and Parquet files, both on the query server's volume. With the Parquet files in the bucket, a query over a week of Home Assistant data took 3.8 s instead of 0.13 s. The build skips a table when its statement, its files and the tables it reads did not change. Every table whose source keeps growing is marked `-- incremental:` and reads only the files it has not read before, so a build's memory and time do not grow with the data; `duckdb/check_tables.py` fails CI for a table that reads a whole source and is not listed in `duckdb/whole_tables.txt`, and `CLAUDE.md` says how to add one. A table marked `-- partition: year(ts), month(ts)` is split into files by month, so a query for a recent period opens only recent files.
+`duckdb/tables.sql` defines clean, deduplicated tables, each with a comment that describes it. `duckdb/build.py` builds them into DuckLake: a SQLite catalog and Parquet files, both on the host's disk next to `raw/`. The build skips a table when its statement, its files and the tables it reads did not change. Every table whose source keeps growing is marked `-- incremental:` and reads only the files it has not read before, so a build's memory and time do not grow with the data; `duckdb/check_tables.py` fails CI for a table that reads a whole source and is not listed in `duckdb/whole_tables.txt`, and `CLAUDE.md` says how to add one. A table marked `-- partition: year(ts), month(ts)` is split into files by month, so a query for a recent period opens only recent files.
 
 ### Query server
 
-A second Fly app (`duckdb/`) serves the tables as a remote MCP server, so Claude can query them from any device. It keeps a copy of the bucket's `raw/` and the DuckLake tables on a 20 GB volume. The raw files in the bucket can rebuild every table. Every route sits under a secret path, `/<MCP_TOKEN>/`:
+The query server (`duckdb/`) serves the tables as a remote MCP server, so Claude can query them from any device. It reads `raw/` in place and keeps the DuckLake tables under `/var/lib/personal-data/query`. The raw files can rebuild every table. Every route sits under a secret path, `/<MCP_TOKEN>/`:
 
 | route | purpose |
 |---|---|
 | `/<token>/mcp` | MCP (streamable HTTP), tools `tables` and `query`. Queries are read-only and can read files only under `raw/` |
-| `POST /<token>/ingest` | the collector names the files it stored. The server downloads them, runs `build.py` in the background and answers 202 at once |
-| `POST /<token>/rebuild` | download every file the local copy lacks, run `build.py` and answer when it is done |
+| `POST /<token>/ingest` | the collector names the files it stored. The server runs `build.py` in the background and answers 202 at once |
+| `POST /<token>/rebuild` | run `build.py` and answer when it is done |
+| `GET /<token>/status` | catalog and build health, read by the collector's `query_server` job |
 
-Each build fetches `tables.sql` and `watchlist.json` from `main`, so a push changes the tables without a deploy. The first build after each start, and one build a day, also list the bucket, to catch files whose ingest call was lost. After 5 minutes without requests or builds, the server exits and the machine stops. The next request starts it again.
+Each build fetches `tables.sql` and `watchlist.json` from `main`, so a push changes the tables without a deploy.
 
-Setup:
+The connector URL is `https://data.carrick.eu/<MCP_TOKEN>/mcp`, added in Claude as a custom connector (Settings, Connectors). The URL is the credential. To replace the token, put the new one in `MCP_TOKEN` and the old one in `MCP_TOKEN_PREVIOUS` (comma-separated) in the token file, deploy, move the clients (the connector, Home Assistant's `rest` sensors), then drop `MCP_TOKEN_PREVIOUS`. A custom connector cannot be edited: remove it and add it again.
 
-```sh
-cd duckdb
-fly apps create --generate-name -o personal   # put the name in fly.toml
-fly volumes create data --size 20 -r ams -a <app>
-fly secrets set -a <app> MCP_TOKEN=$(openssl rand -hex 24) GITHUB_TOKEN=<read-only token for this repo>
-fly secrets set -a <app> AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_ENDPOINT_URL_S3=https://fly.storage.tigris.dev \
-  AWS_REGION=auto BUCKET_NAME=personal-data-raw   # the keys fly storage create set on the collector
-fly deploy --ha=false
-curl -fsS -X POST https://collector.carrick.eu/<token>/rebuild   # first build: download and full build, a few minutes
-fly secrets set -a <collector app> INGEST_URL=https://collector.carrick.eu/<token>/ingest
-```
+### Web pages
 
-Then add `https://collector.carrick.eu/<token>/mcp` as a custom connector in Claude (Settings, Connectors). The URL is the credential: keep it private, and change `MCP_TOKEN` to revoke it.
-
-### Deploy the query server from GitHub
-
-Every push to `main` that touches `duckdb/` runs `.github/workflows/query-server.yml`: it compiles the Python files, deploys with `flyctl deploy --remote-only --ha=false` and checks `/health`. Run it by hand from the Actions tab (or `POST /repos/knyghty/personal-data/actions/workflows/query-server.yml/dispatches` with `{"ref":"main"}`) to deploy without a change. Pull requests run only the check. It needs its own deploy token, because `FLY_API_TOKEN` is scoped to the collector:
-
-```sh
-fly tokens create deploy -a dawn-meadowbrook-804 -x 8760h | gh secret set FLY_API_TOKEN_QUERY -R knyghty/personal-data
-```
-
-### Custom domain
-
-A custom domain (`<domain>`) is the query server under its own name: the map at `/map`, behind a passkey login. `POST /sql` answers one SQL query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`.
-
-```sh
-fly certs add <domain> -a dawn-meadowbrook-804   # then the A and AAAA records it names, at the DNS host
-fly secrets set -a dawn-meadowbrook-804 PUBLIC_HOSTS=<domain>,dawn-meadowbrook-804.fly.dev
-```
-
-A passkey belongs to the host it was registered on. Signed in on one host, `/passkey/handoff?host=<other>` opens the other's passkey page with a 10-minute grant to add one there.
+`data.carrick.eu` also serves the map at `/map`, behind a passkey login, and `POST /sql`, which answers one SQL query (the body) as JSON rows, with `Authorization: Bearer <MCP_TOKEN>`. `PUBLIC_HOSTS` lists the hosts. A passkey belongs to the host it was registered on. Signed in on one host, `/passkey/handoff?host=<other>` opens the other's passkey page with a 10-minute grant to add one there.
 
 Weekly body fat percentage from Withings (measure type 6, value times ten to the power of `unit`):
 

@@ -1,7 +1,0 @@
-# The image CI deploys: the release binary built by the workflow's build job, in the same base as the Dockerfile.
-FROM debian:trixie-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-COPY ci-bin/collector /usr/local/bin/collector
-CMD ["collector"]
