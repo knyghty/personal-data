@@ -27,6 +27,7 @@ import time
 STARTED = time.time()  # before the imports, which are a good part of a cold start
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import re
@@ -424,6 +425,35 @@ async def sql(request: Request) -> Response:
     return JSONResponse(rows)
 
 
+MEMTEST_TOKEN = os.environ.get("MEMTEST_TOKEN", "")
+MEMTEST_REQUEST = os.path.join(ROOT, "memtest-request")  # personal-data-memtest.path starts the test when it appears
+MEMTEST_LOG = os.path.join(ROOT, "memtest.log")
+
+
+async def memtest(request: Request) -> PlainTextResponse:
+    """POST: ask the host for a memtest with the body's NAME=value settings (see memtest.py); GET: its output so far,
+    which ends with `memtest done`. Bearer MEMTEST_TOKEN, which can do nothing else; unset, the route answers 404."""
+    if not MEMTEST_TOKEN or request.headers.get("authorization") != f"Bearer {MEMTEST_TOKEN}":
+        return PlainTextResponse("not found\n", status_code=404)
+    if request.method == "GET":
+        try:
+            with open(MEMTEST_LOG) as f:
+                return PlainTextResponse(f.read())
+        except FileNotFoundError:
+            return PlainTextResponse("")
+    settings = (await request.body()).decode().strip()
+    if not re.fullmatch(r"(?:(?:DUCKDB_[A-Z_]+|REF|COMPARE)=[A-Za-z0-9.]+(?: |$))*", settings):
+        return PlainTextResponse("settings must be NAME=value pairs: DUCKDB_*, REF or COMPARE\n", status_code=400)
+    if os.path.exists(MEMTEST_REQUEST):
+        return PlainTextResponse("a memtest is already waiting\n", status_code=409)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(MEMTEST_LOG)
+    with open(MEMTEST_REQUEST + ".tmp", "w") as f:
+        f.write(settings + "\n")
+    os.replace(MEMTEST_REQUEST + ".tmp", MEMTEST_REQUEST)
+    return PlainTextResponse("requested\n", status_code=202)
+
+
 async def rebuild(request: Request) -> PlainTextResponse:
     code, log = await asyncio.to_thread(build_sync, [], True, True)
     return PlainTextResponse(log, status_code=500 if code else 200)
@@ -483,7 +513,7 @@ async def ingest(request: Request) -> Response:
 
 
 # Paths other machines call. Their requests keep the server up for MACHINE_IDLE_SECONDS, not IDLE_SECONDS.
-MACHINE_PATHS = {f"/{t}/{p}" for t in TOKENS for p in ("ingest", "status", "rebuild")} | {"/sql", "/health"}
+MACHINE_PATHS = {f"/{t}/{p}" for t in TOKENS for p in ("ingest", "status", "rebuild")} | {"/sql", "/health", "/memtest"}
 MCP_METHOD = re.compile(rb'"method"\s*:\s*"([^"]+)"')
 
 
@@ -614,6 +644,7 @@ app = Starlette(
         Route("/health", lambda request: PlainTextResponse("ok")),
         *(r for t in TOKENS for r in token_routes(t)),
         Route("/sql", sql, methods=["POST"]),
+        Route("/memtest", memtest, methods=["GET", "POST"]),
         *web.auth_routes(TOKEN),
         *(r for t in TOKENS[1:] for r in web.token_routes(t)),
         *web.map_routes(connect),

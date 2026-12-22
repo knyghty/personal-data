@@ -80,7 +80,7 @@ Endpoints:
 
 ## Setup
 
-The host config is in `knyghty/infra` (`hosts/scriptorium/default.nix`). Secrets are sops files there: the collector's and the query server's environment files, the connector token (`secrets/scriptorium.personal-data-token.yaml`, `MCP_TOKEN` and the collector's `INGEST_URL`) and the backup's B2 key and restic password. To add a secret for a source, add it to the collector's environment file with `sops` and deploy. Plain settings (user names, query ids) go in the collector's `environment` in `nix/module.nix`.
+The host config is in `knyghty/infra` (`hosts/scriptorium/default.nix`). Secrets are sops files there: the collector's and the query server's environment files, the connector token (`secrets/scriptorium.personal-data-token.yaml`, `MCP_TOKEN`, `MEMTEST_TOKEN` and the collector's `INGEST_URL`) and the backup's B2 key and restic password. To add a secret for a source, add it to the collector's environment file with `sops` and deploy. Plain settings (user names, query ids) go in the collector's `environment` in `nix/module.nix`.
 
 A new host needs `collector/state.json` (tokens and cursors) and `query/passkeys.json` from a backup before the collector starts; `raw/` comes back from the same backup, and the tables are rebuilt from it.
 
@@ -89,6 +89,8 @@ Run the collector locally with the same environment variables and `cargo run` in
 ### Deploy
 
 A merge to `main` deploys nothing by itself. Run `nix flake update personal-data` in `knyghty/infra` and merge that; infra's CI deploys every host with deploy-rs, in about 25 minutes. `.github/workflows/collector.yml` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc` with `RUSTDOCFLAGS=-D warnings` and `cargo test`. `collector/Cargo.toml` turns on every stable rustc, clippy and rustdoc lint, the restriction group included, and forbids `unsafe`. Nothing is allowed back, so any warning fails the build. The `?` operator is one of the banned items, so the code uses the `tri!` macro from `src/tri.rs` instead. `mac/` has the same lints, checked by `.github/workflows/mac.yml` on a macOS runner. `.github/workflows/nix.yml` runs `nix flake check`, which builds both services and runs the VM test in `nix/test.nix`.
+
+`.github/workflows/memtest.yml` measures a commit's build before it is merged (CLAUDE.md). It posts the commit to the query server's `POST /memtest` (Bearer `MEMTEST_TOKEN`, the same value as the GitHub secret of the production environment), which leaves a request for the `personal-data-memtest` path unit. That service runs `duckdb/memtest.py`: a full rebuild into `query/memtest/` with the request's `DUCKDB_*` settings, under its own 1.5 GB cap, which it deletes afterwards. `GET /memtest` serves its filtered output until the next request.
 
 ### Withings
 

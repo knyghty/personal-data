@@ -21,6 +21,7 @@ self: {
           "${pkgs.writeText "query-token.env" ''
             MCP_TOKEN=new-token
             MCP_TOKEN_PREVIOUS=test-token
+            MEMTEST_TOKEN=memtest-token
           ''}"
         ];
         # A local directory stands in for the bucket.
@@ -83,6 +84,20 @@ self: {
     assert status["catalog"] == "ok", status
     machine.succeed("curl -fsS -o /dev/null http://127.0.0.1:8082/new-token/status")
     machine.fail("curl -fsS -o /dev/null http://127.0.0.1:8082/other-token/status")
+
+    # POST /memtest has the host rebuild every table into a scratch lake and serves the filtered output.
+    memtest = "curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer {}' {} http://127.0.0.1:8082/memtest"
+    assert machine.succeed(memtest.format("test-token", "-d DUCKDB_BUILD_THREADS=1")) == "404"
+    assert machine.succeed(memtest.format("memtest-token", "-d LAKE_CATALOG=x")) == "400"
+    assert machine.succeed(memtest.format("memtest-token", "-d DUCKDB_BUILD_THREADS=1")) == "202"
+    machine.wait_until_succeeds(
+        "curl -fsS -H 'Authorization: Bearer memtest-token' http://127.0.0.1:8082/memtest | grep -x 'memtest done'",
+        timeout=600,
+    )
+    log = machine.succeed("curl -fsS -H 'Authorization: Bearer memtest-token' http://127.0.0.1:8082/memtest")
+    assert "build exit" in log and "'DUCKDB_BUILD_THREADS': '1'" in log, log
+    machine.succeed("test ! -e /var/lib/personal-data/query/memtest-request")
+    machine.succeed("test ! -e /var/lib/personal-data/query/memtest")
 
     # The import turns the bucket's .json.gz into raw/ .json.zst the query server can read, and keeps the
     # query log the server's own.
