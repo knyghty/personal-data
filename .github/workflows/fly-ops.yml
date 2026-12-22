@@ -187,6 +187,7 @@ jobs:
             bucket-count | bucket-delete)
               # The old Tigris bucket: counts of files per source and kind (names only, never contents), or with
               # bucket-delete and arg=BUCKET_NAME, every object and the bucket itself.
+              for _ in 1 2 3; do curl -fsS -o /dev/null "https://glimmering-voice-610.fly.dev/health" || true; sleep 5; done
               for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT_URL_S3 BUCKET_NAME; do
                 value=$(FLY_API_TOKEN="$COLLECTOR_TOKEN" flyctl ssh console -a glimmering-voice-610 -q -C "printenv $name" | tr -d '\r\n')
                 [ -n "$value" ] || { echo "no $name"; exit 1; }
