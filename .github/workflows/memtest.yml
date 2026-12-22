@@ -18,32 +18,36 @@ on:
         description: More NAME=value pairs, such as DUCKDB_BUILD_MEMORY_LIMIT=384MB
         required: false
 
+# The query server takes the OIDC token GitHub gives this workflow's run, and no other caller.
 permissions:
   contents: read
+  id-token: write
 
 concurrency: memtest
 
 jobs:
   memtest:
     runs-on: ubuntu-latest
-    environment: production
     timeout-minutes: 60
     steps:
       - name: Run the memtest on scriptorium
         env:
-          MEMTEST_TOKEN: ${{ secrets.MEMTEST_TOKEN }}
           REF: ${{ inputs.ref || github.sha }}
           COMPARE: ${{ inputs.compare }}
           SETTINGS: ${{ inputs.settings }}
         run: |
           url=https://data.carrick.eu/memtest
+          token() {
+            curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=personal-data-memtest" | jq -r .value
+          }
           body="REF=$REF${SETTINGS:+ $SETTINGS}"
           if [ "$COMPARE" = true ]; then body="$body COMPARE=1"; fi
-          curl -fsS --retry 3 -H "Authorization: Bearer $MEMTEST_TOKEN" --data-raw "$body" "$url"
+          curl -fsS --retry 3 -H "Authorization: Bearer $(token)" --data-raw "$body" "$url"
           shown=0
           for _ in $(seq 120); do
             sleep 30
-            curl -fsS --retry 3 -H "Authorization: Bearer $MEMTEST_TOKEN" "$url" > log || continue
+            curl -fsS --retry 3 -H "Authorization: Bearer $(token)" "$url" > log || continue
             tail -n +$((shown + 1)) log
             shown=$(wc -l < log)
             if grep -qx 'memtest done' log; then

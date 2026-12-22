@@ -1,4 +1,23 @@
-self: {
+self:
+let
+  # Signs GitHub-like OIDC tokens for POST /memtest with a key whose JWKS the test serves to the query server.
+  oidc = builtins.toFile "oidc.py" ''
+    import json, sys, time
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    with open("/run/memtest-jwks/jwks.json", "w") as f:
+        json.dump({"keys": [dict(jwk, kid="test", use="sig", alg="RS256")]}, f)
+    claims = dict(iss="https://oidc.test", aud="personal-data-memtest", exp=int(time.time()) + 3600,
+                  repository="knyghty/personal-data",
+                  workflow_ref="knyghty/personal-data/.github/workflows/memtest.yml@refs/heads/main")
+    for name, extra in (("good", {}), ("other", {"workflow_ref": "knyghty/personal-data/.github/workflows/x.yml@x"})):
+        with open(f"/run/memtest-{name}", "w") as f:
+            f.write(jwt.encode(dict(claims, **extra), key, algorithm="RS256", headers={"kid": "test"}))
+  '';
+in
+{
   name = "personal-data";
 
   nodes.machine =
@@ -21,9 +40,12 @@ self: {
           "${pkgs.writeText "query-token.env" ''
             MCP_TOKEN=new-token
             MCP_TOKEN_PREVIOUS=test-token
-            MEMTEST_TOKEN=memtest-token
           ''}"
         ];
+        query.settings = {
+          MEMTEST_ISSUER = "https://oidc.test";
+          MEMTEST_JWKS_URL = "http://127.0.0.1:8090/jwks.json";
+        };
         # A local directory stands in for the bucket.
         import = {
           enable = true;
@@ -85,16 +107,19 @@ self: {
     machine.succeed("curl -fsS -o /dev/null http://127.0.0.1:8082/new-token/status")
     machine.fail("curl -fsS -o /dev/null http://127.0.0.1:8082/other-token/status")
 
-    # POST /memtest has the host rebuild every table into a scratch lake and serves the filtered output.
-    memtest = "curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer {}' {} http://127.0.0.1:8082/memtest"
-    assert machine.succeed(memtest.format("test-token", "-d DUCKDB_BUILD_THREADS=1")) == "404"
-    assert machine.succeed(memtest.format("memtest-token", "-d LAKE_CATALOG=x")) == "400"
-    assert machine.succeed(memtest.format("memtest-token", "-d DUCKDB_BUILD_THREADS=1")) == "202"
-    machine.wait_until_succeeds(
-        "curl -fsS -H 'Authorization: Bearer memtest-token' http://127.0.0.1:8082/memtest | grep -x 'memtest done'",
-        timeout=600,
-    )
-    log = machine.succeed("curl -fsS -H 'Authorization: Bearer memtest-token' http://127.0.0.1:8082/memtest")
+    # POST /memtest, from the memtest workflow's OIDC token only, has the host rebuild every table into a scratch
+    # lake and serves the filtered output.
+    python = "${self.packages.x86_64-linux.query-env}/bin/python"
+    machine.succeed(f"mkdir /run/memtest-jwks && {python} ${oidc}")
+    machine.succeed(f"systemd-run --unit memtest-jwks {python} -m http.server -b 127.0.0.1 -d /run/memtest-jwks 8090")
+    machine.wait_for_open_port(8090)
+    memtest = "curl -sS -o /dev/null -w '%{{http_code}}' -H \"Authorization: Bearer $(cat /run/memtest-{})\" {} http://127.0.0.1:8082/memtest"
+    assert machine.succeed(memtest.format("other", "-d DUCKDB_BUILD_THREADS=1")) == "401"
+    assert machine.succeed(memtest.format("good", "-d LAKE_CATALOG=x")) == "400"
+    assert machine.succeed(memtest.format("good", "-d DUCKDB_BUILD_THREADS=1")) == "202"
+    get = "curl -fsS -H \"Authorization: Bearer $(cat /run/memtest-good)\" http://127.0.0.1:8082/memtest"
+    machine.wait_until_succeeds(f"{get} | grep -x 'memtest done'", timeout=600)
+    log = machine.succeed(get)
     assert "build exit" in log and "'DUCKDB_BUILD_THREADS': '1'" in log, log
     machine.succeed("test ! -e /var/lib/personal-data/query/memtest-request")
     machine.succeed("test ! -e /var/lib/personal-data/query/memtest")

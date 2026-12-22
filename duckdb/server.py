@@ -44,6 +44,7 @@ telemetry.init("query-server")
 
 import duckdb
 import httpx
+import jwt
 import sentry_sdk
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -425,16 +426,38 @@ async def sql(request: Request) -> Response:
     return JSONResponse(rows)
 
 
-MEMTEST_TOKEN = os.environ.get("MEMTEST_TOKEN", "")
 MEMTEST_REQUEST = os.path.join(ROOT, "memtest-request")  # personal-data-memtest.path starts the test when it appears
 MEMTEST_LOG = os.path.join(ROOT, "memtest.log")
+MEMTEST_ISSUER = os.environ.get("MEMTEST_ISSUER", "https://token.actions.githubusercontent.com")
+MEMTEST_JWKS = jwt.PyJWKClient(os.environ.get("MEMTEST_JWKS_URL", f"{MEMTEST_ISSUER}/.well-known/jwks"))
+MEMTEST_WORKFLOW = "knyghty/personal-data/.github/workflows/memtest.yml@"
+
+
+def memtest_caller(authorization: str | None) -> bool:
+    """Whether the bearer is an OIDC token GitHub gave this repo's memtest workflow for this audience."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    token = authorization.removeprefix("Bearer ")
+    try:
+        claims = jwt.decode(
+            token,
+            MEMTEST_JWKS.get_signing_key_from_jwt(token).key,
+            algorithms=["RS256"],
+            audience="personal-data-memtest",
+            issuer=MEMTEST_ISSUER,
+        )
+    except jwt.PyJWTError:
+        return False
+    return claims.get("repository") == "knyghty/personal-data" and str(claims.get("workflow_ref", "")).startswith(
+        MEMTEST_WORKFLOW
+    )
 
 
 async def memtest(request: Request) -> PlainTextResponse:
     """POST: ask the host for a memtest with the body's NAME=value settings (see memtest.py); GET: its output so far,
-    which ends with `memtest done`. Bearer MEMTEST_TOKEN, which can do nothing else; unset, the route answers 404."""
-    if not MEMTEST_TOKEN or request.headers.get("authorization") != f"Bearer {MEMTEST_TOKEN}":
-        return PlainTextResponse("not found\n", status_code=404)
+    which ends with `memtest done`. Only the memtest workflow can call it, with the OIDC token GitHub gives its run."""
+    if not await asyncio.to_thread(memtest_caller, request.headers.get("authorization")):
+        return PlainTextResponse("unauthorized\n", status_code=401)
     if request.method == "GET":
         try:
             with open(MEMTEST_LOG) as f:
