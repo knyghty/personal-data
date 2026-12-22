@@ -12,14 +12,17 @@ import time
 import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
-TOKEN = os.environ.get("MCP_TOKEN", "")
+TOKENS = [t for t in (os.environ.get("MCP_TOKEN", ""), *os.environ.get("MCP_TOKEN_PREVIOUS", "").split(",")) if t]
 TOOL_OP = "mcp.tool"
 
 
 def scrub(event, hint):
-    if not TOKEN:
+    if not TOKENS:
         return event
-    return json.loads(json.dumps(event, default=str).replace(TOKEN, "<token>"))
+    text = json.dumps(event, default=str)
+    for token in TOKENS:
+        text = text.replace(token, "<token>")
+    return json.loads(text)
 
 
 def keep_transaction(event, hint):

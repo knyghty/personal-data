@@ -16,6 +16,13 @@ self: {
           MCP_TOKEN=test-token
           SESSION_SECRET=test-session
         ''}";
+        # A new token overrides it, and the old one keeps working until it is dropped.
+        query.extraEnvironmentFiles = [
+          "${pkgs.writeText "query-token.env" ''
+            MCP_TOKEN=new-token
+            MCP_TOKEN_PREVIOUS=test-token
+          ''}"
+        ];
         # A local directory stands in for the bucket.
         import = {
           enable = true;
@@ -74,6 +81,8 @@ self: {
     assert code in ("200", "500"), code
     status = json.loads(machine.succeed("curl -fsS http://127.0.0.1:8082/test-token/status"))
     assert status["catalog"] == "ok", status
+    machine.succeed("curl -fsS -o /dev/null http://127.0.0.1:8082/new-token/status")
+    machine.fail("curl -fsS -o /dev/null http://127.0.0.1:8082/other-token/status")
 
     # The import turns the bucket's .json.gz into raw/ .json.zst the query server can read, and keeps the
     # query log the server's own.

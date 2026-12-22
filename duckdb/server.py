@@ -57,6 +57,8 @@ import sync
 import web
 
 TOKEN = os.environ["MCP_TOKEN"]
+# A replaced token keeps working until every client has the new URL; then MCP_TOKEN_PREVIOUS is removed.
+TOKENS = [TOKEN, *filter(None, os.environ.get("MCP_TOKEN_PREVIOUS", "").split(","))]
 CATALOG = os.environ.get("LAKE_CATALOG", "/data/lake.sqlite")
 LAKE_DATA = os.environ.get("LAKE_DATA", f"s3://{sync.BUCKET}/lake/")
 ROOT = sync.ROOT
@@ -409,7 +411,7 @@ def sql_rows(sql: str) -> list[dict]:
 
 async def sql(request: Request) -> Response:
     """One read-only query from the body (plain SQL) as JSON rows. Bearer MCP_TOKEN."""
-    if request.headers.get("authorization") != f"Bearer {TOKEN}":
+    if request.headers.get("authorization") not in {f"Bearer {t}" for t in TOKENS}:
         return PlainTextResponse("unauthorized\n", status_code=401)
     text = (await request.body()).decode()
     started, t0 = querylog.now(), time.monotonic()
@@ -481,7 +483,7 @@ async def ingest(request: Request) -> Response:
 
 
 # Paths other machines call. Their requests keep the server up for MACHINE_IDLE_SECONDS, not IDLE_SECONDS.
-MACHINE_PATHS = {f"/{TOKEN}/ingest", f"/{TOKEN}/status", f"/{TOKEN}/rebuild", "/sql", "/health"}
+MACHINE_PATHS = {f"/{t}/{p}" for t in TOKENS for p in ("ingest", "status", "rebuild")} | {"/sql", "/health"}
 MCP_METHOD = re.compile(rb'"method"\s*:\s*"([^"]+)"')
 
 
@@ -500,7 +502,10 @@ class Activity:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        name = f"{scope['method']} {scope['path'].replace(TOKEN, '<token>')}"
+        path = scope["path"]
+        for t in TOKENS:
+            path = path.replace(t, "<token>")
+        name = f"{scope['method']} {path}"
         if scope["path"] in MACHINE_PATHS:
             last_machine, last_path = time.monotonic(), name
             await self.app(scope, receive, send)
@@ -589,6 +594,15 @@ async def lifespan(app: Starlette):
         yield
 
 
+def token_routes(token: str) -> list[Route]:
+    """The machine routes under one token."""
+    return [
+        Route(f"/{token}/rebuild", rebuild, methods=["POST"]),
+        Route(f"/{token}/ingest", ingest, methods=["POST"]),
+        Route(f"/{token}/status", status),
+    ]
+
+
 mcp_app = mcp.streamable_http_app(
     stateless_http=True,
     json_response=True,
@@ -598,13 +612,12 @@ mcp_app = mcp.streamable_http_app(
 app = Starlette(
     routes=[
         Route("/health", lambda request: PlainTextResponse("ok")),
-        Route(f"/{TOKEN}/rebuild", rebuild, methods=["POST"]),
-        Route(f"/{TOKEN}/ingest", ingest, methods=["POST"]),
-        Route(f"/{TOKEN}/status", status),
+        *(r for t in TOKENS for r in token_routes(t)),
         Route("/sql", sql, methods=["POST"]),
         *web.auth_routes(TOKEN),
+        *(r for t in TOKENS[1:] for r in web.token_routes(t)),
         *web.map_routes(connect),
-        Mount(f"/{TOKEN}", app=mcp_app),  # serves /<token>/mcp
+        *(Mount(f"/{t}", app=mcp_app) for t in TOKENS),  # serves /<token>/mcp
     ],
     lifespan=lifespan,
 )
