@@ -119,8 +119,8 @@ in
     assert machine.succeed(memtest.format("good", "-d DUCKDB_BUILD_THREADS=1")) == "202"
     get = "curl -fsS -H \"Authorization: Bearer $(cat /run/memtest-good)\" http://127.0.0.1:8082/memtest"
     machine.wait_until_succeeds(f"{get} | grep -x 'memtest done'", timeout=600)
-    log = machine.succeed(get)
-    assert "build exit" in log and "'DUCKDB_BUILD_THREADS': '1'" in log, log
+    output = machine.succeed(get)
+    assert "build exit" in output and "'DUCKDB_BUILD_THREADS': '1'" in output, output
     machine.succeed("test ! -e /var/lib/personal-data/query/memtest-request")
     machine.succeed("test ! -e /var/lib/personal-data/query/memtest")
 
