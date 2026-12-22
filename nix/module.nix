@@ -187,7 +187,9 @@ in
         HOME = "${dir}/query";
         RELEASE = release;
         MALLOC_ARENA_MAX = "2";
-        # As on Fly; see duckdb/fly.toml for why.
+        # Queries share 1 GB. A build has its own 512 MB on one thread: with what Python and the catalog hold
+        # besides, it stays under about 850 MB, and a table that runs out of memory needs a rewrite that sorts or
+        # reads file by file, not a higher limit (CLAUDE.md). The daily merge of small files runs at COMPACT_HOUR_UTC.
         DUCKDB_MEMORY_LIMIT = "1GB";
         DUCKDB_THREADS = "2";
         DUCKDB_BUILD_MEMORY_LIMIT = "512MB";
@@ -233,7 +235,6 @@ in
         PUBLIC_URL = "https://${cfg.collector.host}";
         RELEASE = release;
         RUST_LOG = "info";
-        # As on Fly; see collector/fly.toml.
         GITHUB_REPO = "knyghty/personal-data";
         GITHUB_BRANCH = "main";
         GITHUB_USER = "knyghty";
@@ -369,7 +370,7 @@ in
       };
     };
 
-    # What Fly's scheduled machine did: start the hourly run, at :23.
+    # Start the hourly run at :23.
     systemd.services.personal-data-hourly = lib.mkIf cfg.collector.enable {
       description = "personal-data hourly run";
       after = [ "personal-data-collector.service" ];
