@@ -98,7 +98,8 @@ if ref := os.environ.get("REF"):
 print("settings:", {k: v for k, v in env.items() if k.startswith(("DUCKDB_", "MALLOC_", "COMPACT_"))}, flush=True)
 started, code = time.monotonic(), None
 PASS = re.compile(r"^  \d+s, peak \d+ MB: (merge )?[\w.]+$|^build peak \d+ MB$|^compacted in \d+s, peak \d+ MB$")
-# A failed table's line is `<table>: <error>`: only the table and the kind of error pass.
+# A failed table's line is `<table>: <error>`: only the table and the kind of error pass. A source without files yet,
+# and what is built on it, fails every build and is not counted (build.py exits 0 for those too).
 FAILED = re.compile(r"^([\w.]+): ((?:[A-Za-z]+ )*Error|[A-Za-z]+Exception)?")
 try:
     build = subprocess.Popen(
@@ -113,6 +114,8 @@ try:
             for table, kind in re.findall(r"([\w.]+): ((?:[A-Za-z]+ )*Error)", line[9:]):
                 print(f"failed: merge {table} ({kind})", flush=True)
             print("failed: compact", flush=True)
+        elif "No files found" in line or "does not exist" in line:
+            pass
         elif (m := FAILED.match(line)) and not line.endswith(" new files"):
             print(f"failed: {m.group(1)} ({m.group(2) or 'error'})", flush=True)
     code = build.wait()
