@@ -114,8 +114,6 @@ try:
             for table, kind in re.findall(r"([\w.]+): ((?:[A-Za-z]+ )*Error)", line[9:]):
                 print(f"failed: merge {table} ({kind})", flush=True)
             print("failed: compact", flush=True)
-        elif "No files found" in line or "does not exist" in line:
-            pass
         elif (m := FAILED.match(line)) and not line.endswith(" new files"):
             # As in build.py: a source without files, and a table missing because of one, is not a failure.
             word = "skipped" if "No files found" in line or "does not exist" in line else "failed"
