@@ -4,7 +4,7 @@
 # REF=<commit sha> runs build.py and tables.sql from that commit instead of the deployed ones, and COMPARE=1 then says
 # which tables hold other rows than the live lake's. Prints each process's memory, the build's per-table peaks (build.py
 # prints them) and the processes again. The workflow's log is public, so of the build's output only the timing and peak
-# lines and the names of failed tables pass.
+# lines and the names of failed tables pass: `failed:` fails the workflow, `skipped:` (a source without files yet) not.
 import os, re, shutil, subprocess, sys, time, urllib.request
 
 SETTINGS = re.compile(r"(?:(?:DUCKDB_[A-Z_]+|REF|COMPARE)=[A-Za-z0-9.]+(?: |$))*")
@@ -114,7 +114,9 @@ try:
                 print(f"failed: merge {table} ({kind})", flush=True)
             print("failed: compact", flush=True)
         elif (m := FAILED.match(line)) and not line.endswith(" new files"):
-            print(f"failed: {m.group(1)} ({m.group(2) or 'error'})", flush=True)
+            # As in build.py: a source without files, and a table missing because of one, is not a failure.
+            word = "skipped" if "No files found" in line or "does not exist" in line else "failed"
+            print(f"{word}: {m.group(1)} ({m.group(2) or 'error'})", flush=True)
     code = build.wait()
     if os.environ.get("COMPARE"):
         compare()

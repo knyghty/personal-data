@@ -5,6 +5,9 @@ Run with `python test_build.py` from duckdb/ (needs duckdb, numpy and sentry-sdk
 
 import json
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -91,6 +94,31 @@ class Incremental(unittest.TestCase):
         self.assertEqual(self.run_table("-- merge: k"), [(1, "kept")])
         self.write("1", [(1, "b")])
         self.assertEqual(self.run_table("-- merge: k"), [(1, "b")])
+
+
+class Memtest(unittest.TestCase):
+    def test_a_source_without_files_is_not_a_failure(self) -> None:
+        """memtest.py passes `failed:` only for what build.py counts as failed; the workflow fails on that word."""
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "memtest.py"), d)
+            lines = [
+                'empty: IO Error: No files found that match the pattern "raw/empty/kind/**/*.json*"',
+                "on_empty: Catalog Error: Table with name empty does not exist!",
+                "broken: Conversion Error: Could not convert string 'x' to INT32",
+                "  7s, peak 300 MB: fine",
+            ]
+            with open(os.path.join(d, "build.py"), "w") as f:
+                f.write(f"import sys\nprint({chr(10).join(lines)!r}, file=sys.stderr)\n")
+            env = {k: v for k, v in os.environ.items() if k not in ("MEMTEST_REQUEST", "MEMTEST_LOG", "REF", "COMPARE")}
+            env.update(MEMTEST_DIR=os.path.join(d, "scratch"), RAW_ROOT=d)
+            out = subprocess.run(
+                [sys.executable, os.path.join(d, "memtest.py")], env=env, capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+        self.assertIn("skipped: empty (IO Error)", out)
+        self.assertIn("skipped: on_empty (Catalog Error)", out)
+        self.assertEqual([line for line in out if line.startswith("failed: ")], ["failed: broken (Conversion Error)"])
+        self.assertIn("  7s, peak 300 MB: fine", out)
+        self.assertIn("build exit 0 after 0s", out)
 
 
 if __name__ == "__main__":
