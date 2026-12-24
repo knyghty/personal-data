@@ -232,6 +232,8 @@ pub(crate) struct Config {
     pub twitch_client_secret: Option<String>,
     /// Twitch's OAuth base.
     pub twitch_id_url: String,
+    /// Withings' data API base.
+    pub withings_api_url: String,
     /// Earliest day to backfill Withings data from.
     pub withings_backfill_from: Option<String>,
     /// Withings application client id.
@@ -846,6 +848,7 @@ impl Env {
             twitch_client_id: self.get("TWITCH_CLIENT_ID"),
             twitch_client_secret: self.get("TWITCH_CLIENT_SECRET"),
             twitch_id_url: "https://id.twitch.tv".into(),
+            withings_api_url: "https://wbsapi.withings.net".into(),
             withings_backfill_from: self.get("WITHINGS_BACKFILL_FROM"),
             withings_client_id: self.get("WITHINGS_CLIENT_ID"),
             withings_client_secret: self.get("WITHINGS_CLIENT_SECRET"),

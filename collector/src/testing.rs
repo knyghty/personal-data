@@ -190,6 +190,7 @@ pub(crate) fn app_with(github_api: &str, tweak: impl FnOnce(&mut Config)) -> Arc
         twitch_client_id: None,
         twitch_client_secret: None,
         twitch_id_url: "http://localhost".into(),
+        withings_api_url: "http://localhost".into(),
         withings_backfill_from: None,
         withings_client_id: None,
         withings_client_secret: None,

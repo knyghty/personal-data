@@ -444,6 +444,22 @@ async fn daily_registers_the_callback_once_and_snapshots() -> Result<()> {
     Ok(())
 }
 
+/// A callback left by a previous host goes; one set elsewhere stays.
+#[tokio::test]
+async fn daily_drops_the_callback_of_a_previous_host() -> Result<()> {
+    let (app, _, fake) = setup().await;
+    tri!(PERSONAL.daily(&app).await);
+    let token: String = tri!(app.store.get("bunq/notify_token").context("notify token"));
+    let own = json!({"category": "MUTATION", "notification_target": format!("http://localhost/bunq/notify/{token}")});
+    let other =
+        json!({"category": "MUTATION", "notification_target": "https://other.example/hook"});
+    let old = json!({"category": "MUTATION", "notification_target": format!("https://old.example/bunq/notify/{token}")});
+    lock(&fake).filters = vec![old, other.clone(), own.clone()];
+    tri!(PERSONAL.daily(&app).await);
+    ensure!(lock(&fake).filters == [other, own], "old host dropped");
+    Ok(())
+}
+
 /// The callback refuses a wrong token, and with the right one stores the body and pulls what is new.
 #[tokio::test]
 async fn notification_needs_the_token_and_pulls_new_events() -> Result<()> {
@@ -569,7 +585,7 @@ async fn live_sandbox() -> Result<()> {
         cfg.bunq_api_key = Some(key);
         cfg.bunq_api_url = "https://public-api.sandbox.bunq.com".into();
         // bunq checks that the callback host resolves. The real app answers 401 to the unknown token.
-        cfg.public_url = "https://glimmering-voice-610.fly.dev".into();
+        cfg.public_url = "https://collector.carrick.eu".into();
     });
     tri!(PERSONAL.hourly(&app).await);
     tri!(PERSONAL.hourly(&app).await);

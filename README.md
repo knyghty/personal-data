@@ -18,7 +18,7 @@ Sources and types:
 
 | source | types | cadence |
 |---|---|---|
-| withings | `measure`, `activity`, `workouts`, `sleep_summary`, `intraday_activity`, `sleep`, `heart`, `heart_signal`, `notification`, and daily `user_devices`, `user_goals` | hourly poll plus webhook |
+| withings | `measure`, `activity`, `workouts`, `sleep_summary`, `intraday_activity`, `sleep`, `heart`, `heart_signal`, `notification`, and daily `user_devices`, `user_goals`, `notify_subscription` | hourly poll plus webhook |
 | apple_health | one type per Health Auto Export automation, named after the automation | pushed by the phone |
 | screen_time | `push`: Mac app usage, iPhone and iPad app focus, Biome stream names and media records, Claude Code activity, Safari, Firefox and Orion history, Photos metadata and labels, Podcasts play state, Obsidian note metadata, shell command history, SMS and RCS messages | pushed by the Mac every 15 minutes |
 | network | `push`: UniFi clients with signal and rates, the access point's radios and neighbouring networks, AdGuard DNS queries counted per client and domain | pushed by the Home Assistant Pi every hour |
@@ -94,7 +94,7 @@ A merge to `main` deploys nothing by itself. Run `nix flake update personal-data
 
 ### Withings
 
-1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://collector.carrick.eu/withings/callback`. The notification callback is registered by the collector itself.
+1. Create an application at https://developer.withings.com (Public API). Set the callback URL to `https://collector.carrick.eu/withings/callback`. The notification callback is registered by the collector itself, which also revokes the ones a previous `PUBLIC_URL` left.
 2. Add the client id and secret to the collector's environment file.
 3. Open `https://collector.carrick.eu/withings/auth?key=<ADMIN_SECRET>` in a browser and approve all scopes. The callback stores the tokens on the volume and subscribes to notifications.
 4. The next run pulls the full history of measures, activity, workouts and sleep summaries. Per-minute sleep, intraday activity and ECG are pulled from `WITHINGS_BACKFILL_FROM` (`YYYY-MM-DD`, default one year back). Each run pulls 200 days, in commits of 20 days.
@@ -305,7 +305,7 @@ Each run lists the monetary accounts and pulls four lists per account: `payment`
 
 The user event feed is not used. It hides card settlements and savings transfers behind other event types, and its auto-save entries made one page of 200 events 20 MB.
 
-The daily job also registers a callback for the `MUTATION` category at `https://collector.carrick.eu/bunq/notify/<token>`. bunq posts there on every balance change and the collector pulls the new events at once. If the machine is stopped, bunq retries up to five times a minute apart, which covers the start. Existing callbacks on the account are kept.
+The daily job also registers a callback for the `MUTATION` category at `https://collector.carrick.eu/bunq/notify/<token>`. bunq posts there on every balance change and the collector pulls the new events at once. If the machine is stopped, bunq retries up to five times a minute apart, which covers the start. Other callbacks on the account are kept, except those a previous `PUBLIC_URL` left.
 
 bunq allows 3 GET requests per 3 seconds, so the collector waits about a second between pages. The API key can move money, so it is never written to the repo or the logs.
 
