@@ -637,7 +637,8 @@ impl Client<'_> {
         Ok(())
     }
 
-    /// Register the callback for balance changes, keeping any filters set elsewhere. Idempotent.
+    /// Register the callback for balance changes and drop the ones a previous host of the collector left, keeping
+    /// any filters set elsewhere. Idempotent.
     async fn subscribe(&self) -> Result<()> {
         let token = if let Some(stored) = self.app.store.get::<String>(&self.key("notify_token")) {
             stored
@@ -648,7 +649,9 @@ impl Client<'_> {
             tri!(self.app.store.set(&self.key("notify_token"), &minted));
             minted
         };
-        let target = format!("{}/{}/notify/{token}", self.app.cfg.public_url, self.name);
+        // The token makes the path ours, whatever the host.
+        let own_path = format!("/{}/notify/{token}", self.name);
+        let target = format!("{}{own_path}", self.app.cfg.public_url);
         let session = tri!(self.session(false).await);
         let path = format!("/v1/user/{}/notification-filter-url", session.user_id);
         let (live, current, _) = tri!(self.get(&path).await);
@@ -662,6 +665,14 @@ impl Client<'_> {
                 json!({"category": filter.get("category"), "notification_target": filter.get("notification_target")})
             })
             .collect();
+        let before = filters.len();
+        filters.retain(|filter| {
+            filter
+                .get("notification_target")
+                .and_then(Value::as_str)
+                .is_none_or(|url| url == target || !url.ends_with(&own_path))
+        });
+        let dropped = before.saturating_sub(filters.len());
         let registered = filters.iter().any(|filter| {
             filter
                 .get("category")
@@ -670,10 +681,12 @@ impl Client<'_> {
                     .get("notification_target")
                     .is_some_and(|url| url == target.as_str())
         });
-        if registered {
+        if registered && dropped == 0 {
             return Ok(());
         }
-        filters.push(json!({"category": CATEGORY, "notification_target": target}));
+        if !registered {
+            filters.push(json!({"category": CATEGORY, "notification_target": target}));
+        }
         let installation = tri!(self.installation().await);
         let private = tri!(
             PrivateKey::from_pkcs8_pem(&installation.private_key).context("decode private key")
@@ -694,7 +707,10 @@ impl Client<'_> {
         if !status.is_success() {
             bail!("bunq notification-filter-url {status}: {text}");
         }
-        info!("{}: callback registered for {CATEGORY}", self.name);
+        info!(
+            "{}: callback registered for {CATEGORY}, {dropped} old dropped",
+            self.name
+        );
         Ok(())
     }
 }

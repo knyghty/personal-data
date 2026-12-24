@@ -27,6 +27,8 @@ use crate::app::App;
 use crate::storage::{self, File, count};
 use crate::tri;
 
+/// Path of the notification callback, the same on every host the collector has had.
+const CALLBACK_PATH: &str = "/withings/notify";
 /// Daily activity summaries.
 const ACTIVITY: Spec = Spec {
     action: "getactivity",
@@ -37,8 +39,6 @@ const ACTIVITY: Spec = Spec {
 };
 /// Fields of an activity summary.
 const ACTIVITY_FIELDS: &str = "steps,distance,elevation,soft,moderate,intense,active,calories,totalcalories,hr_average,hr_min,hr_max,hr_zone_0,hr_zone_1,hr_zone_2,hr_zone_3";
-/// Origin of the data API.
-const API: &str = "https://wbsapi.withings.net";
 /// Notification categories to subscribe to (see the Withings notification categories page).
 const APPLIS: &[u32] = &[1, 2, 4, 16, 44, 46, 50, 51, 52, 54, 55, 58, 62];
 /// The authorisation page.
@@ -148,7 +148,7 @@ impl<'app> Client<'app> {
             let response = tri!(
                 self.app
                     .http
-                    .post(format!("{API}{path}"))
+                    .post(format!("{}{path}", self.app.cfg.withings_api_url))
                     .bearer_auth(&current.access_token)
                     .form(params)
                     .send()
@@ -212,7 +212,9 @@ impl<'app> Client<'app> {
         if let Err(error) = self.app.store.remove("withings/oauth_state") {
             warn!("withings: forgetting the oauth state failed: {error:#}");
         }
-        self.subscribe_all().await;
+        if let Err(error) = self.subscribe_all().await {
+            warn!("withings: subscribing to notifications failed: {error:#}");
+        }
         Ok(tokens.userid)
     }
 
@@ -500,21 +502,86 @@ impl<'app> Client<'app> {
         .await
     }
 
-    /// Subscribe the notification callback to every category in `APPLIS`, logging failures.
-    async fn subscribe_all(&self) {
-        let callback = format!("{}/withings/notify", self.app.cfg.public_url);
-        for appli in APPLIS {
-            let params = [
-                ("action", "subscribe".to_owned()),
-                ("callbackurl", callback.clone()),
+    /// Revoke the callbacks of one category that point at a host the collector has left. Returns the category's
+    /// callbacks as they were, and the ones revoked.
+    async fn revoke_old(&self, appli: u32, callback: &str) -> Result<(Value, Vec<String>)> {
+        let params = [("action", "list".to_owned()), ("appli", appli.to_string())];
+        let (reply, _) = tri!(self.call("/notify", &params).await);
+        let profiles = reply.pointer("/body/profiles").cloned().unwrap_or_default();
+        let old: Vec<String> = profiles
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|profile| {
+                profile
+                    .get("appli")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|listed| listed == u64::from(appli))
+            })
+            .filter_map(|profile| profile.get("callbackurl").and_then(Value::as_str))
+            .filter(|url| *url != callback && url.ends_with(CALLBACK_PATH))
+            .map(ToOwned::to_owned)
+            .collect();
+        for url in &old {
+            let revoke = [
+                ("action", "revoke".to_owned()),
+                ("callbackurl", url.clone()),
                 ("appli", appli.to_string()),
-                ("comment", "personal-data".to_owned()),
             ];
-            match self.call("/notify", &params).await {
-                Ok(_) => info!("withings: subscribed appli {appli}"),
-                Err(error) => warn!("withings: subscribe appli {appli} failed: {error:#}"),
-            }
+            drop(tri!(self.call("/notify", &revoke).await));
+            info!("withings: revoked appli {appli} at {url}");
         }
+        Ok((profiles, old))
+    }
+
+    /// Subscribe the callback to one category, after revoking its callbacks at earlier hosts. Failures are logged and
+    /// part of the returned record.
+    async fn subscribe(&self, appli: u32, callback: &str) -> Value {
+        let mut errors = Vec::new();
+        let (before, old) = match self.revoke_old(appli, callback).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                errors.push(format!("revoke: {error:#}"));
+                (Value::Null, Vec::new())
+            }
+        };
+        let params = [
+            ("action", "subscribe".to_owned()),
+            ("callbackurl", callback.to_owned()),
+            ("appli", appli.to_string()),
+            ("comment", "personal-data".to_owned()),
+        ];
+        if let Err(error) = self.call("/notify", &params).await {
+            errors.push(format!("subscribe: {error:#}"));
+        }
+        if errors.is_empty() {
+            info!("withings: subscribed appli {appli}");
+        } else {
+            warn!("withings: appli {appli}: {}", errors.join("; "));
+        }
+        json!({"appli": appli, "before": before, "revoked": old, "errors": errors})
+    }
+
+    /// Point every category in `APPLIS` at this host's callback and at no earlier host's, which Withings would keep
+    /// calling and mail the user about. A category that fails is tried again the next day. What Withings had and what
+    /// changed is stored, since only the collector can ask.
+    async fn subscribe_all(&self) -> Result<()> {
+        let callback = format!("{}{CALLBACK_PATH}", self.app.cfg.public_url);
+        let mut categories = Vec::new();
+        for appli in APPLIS {
+            categories.push(self.subscribe(*appli, &callback).await);
+        }
+        let now = Utc::now();
+        let file = File {
+            path: storage::path(SOURCE, "notify_subscription", now, None, "json"),
+            content: tri!(serde_json::to_string(
+                &json!({"fetched_at": now, "callback": callback, "categories": categories})
+            )),
+        };
+        drop(tri!(
+            self.app.save(&[file], "withings: subscriptions").await
+        ));
+        self.app.store.set("withings/callback", &callback)
     }
 
     /// Exchange a code or a refresh token for new tokens and persist them before returning.
@@ -528,7 +595,7 @@ impl<'app> Client<'app> {
         let response = tri!(
             self.app
                 .http
-                .post(format!("{API}/v2/oauth2"))
+                .post(format!("{}/v2/oauth2", self.app.cfg.withings_api_url))
                 .form(&form)
                 .send()
                 .await
@@ -698,8 +765,7 @@ impl Source for Withings {
             });
         }
         drop(tri!(app.save(&files, "withings: daily").await));
-        client.subscribe_all().await;
-        Ok(())
+        client.subscribe_all().await
     }
 
     async fn hourly(&self, app: &App) -> Result<()> {
@@ -731,6 +797,11 @@ impl Source for Withings {
                     break;
                 }
             }
+        }
+        // After a move to another host, change the callbacks at once instead of at the next daily run.
+        let callback = format!("{}{CALLBACK_PATH}", app.cfg.public_url);
+        if app.store.get("withings/callback") != Some(callback) {
+            tri!(client.subscribe_all().await);
         }
         Ok(())
     }
