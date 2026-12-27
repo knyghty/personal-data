@@ -173,7 +173,7 @@ SELECT w.id, w.category, to_timestamp(w.startdate) AS start_ts, to_timestamp(w.e
        w.data.calories AS kcal, w.data.intensity, w.data.distance AS distance_m, w.data.steps,
        w.data.hr_average AS hr_avg, w.data.hr_min, w.data.hr_max,
        w.data.hr_zone_0 AS hr_zone_0_s, w.data.hr_zone_1 AS hr_zone_1_s, w.data.hr_zone_2 AS hr_zone_2_s, w.data.hr_zone_3 AS hr_zone_3_s,
-       w.data.spo2_average AS spo2_avg
+       w.data.spo2_average::DOUBLE AS spo2_avg  -- null in every workout so far, so its type has to be named
 FROM read_json('raw/withings/workouts/**/*.json*', union_by_name = true),
      unnest(response.body.series) AS t(w)
 QUALIFY row_number() OVER (PARTITION BY w.id ORDER BY w.modified DESC) = 1;
