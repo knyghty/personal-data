@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["duckdb==1.5.6", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.1.1", "sentry-sdk==2.77.0"]
+# dependencies = ["duckdb==2.0.1", "numpy==2.5.5", "openpyxl==3.1.5", "pypdf[crypto]==6.1.1", "sentry-sdk==2.77.0"]
 # ///
 """Build the tables in DuckLake from raw/ with the statements in tables.sql.
 
@@ -214,7 +214,11 @@ def connect() -> duckdb.DuckDBPyConnection:
         db.execute("PRAGMA journal_mode = WAL")
     # No data inlining: small inserts would go into the catalog, and DuckLake 1.5.6 cannot read JSON[] columns back
     # from there ("Failed to read inlined data ... Malformed JSON").
-    con.execute(f"ATTACH 'ducklake:sqlite:{CATALOG}' AS lake (DATA_PATH '{DATA}', DATA_INLINING_ROW_LIMIT 0); USE lake")
+    # The catalog stays in DuckLake format 1.0, which DuckDB 1.5 can read too, so an upgrade to 2.0 can be undone.
+    con.execute(
+        f"ATTACH 'ducklake:sqlite:{CATALOG}' AS lake "
+        f"(DATA_PATH '{DATA}', DATA_INLINING_ROW_LIMIT 0, DUCKLAKE_VERSION '1.0'); USE lake"
+    )
     con.execute("CREATE SCHEMA IF NOT EXISTS staging")
     con.execute("CREATE TABLE IF NOT EXISTS staging._ingested (tbl VARCHAR, digest VARCHAR, filename VARCHAR)")
     con.execute("CREATE TABLE IF NOT EXISTS staging._built (tbl VARCHAR, digest VARCHAR, inputs VARCHAR)")
