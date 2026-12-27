@@ -36,7 +36,7 @@ jobs:
       - run: python -m py_compile *.py
       # Every table reads only new files or is listed as small: the build's memory must not grow with the data.
       - run: python check_tables.py
-      - run: pip install -q duckdb==1.5.6 numpy==2.5.5 sentry-sdk==2.77.0 && python test_build.py
+      - run: pip install -q duckdb==2.0.1 numpy==2.5.5 sentry-sdk==2.77.0 && python test_build.py
 
   # The query server runs on scriptorium since 2026-12-21: a merge here deploys once infra bumps its personal-data
   # input. The Fly app only forwards there (fly/forwarder), so this workflow no longer deploys to Fly.
