@@ -121,5 +121,73 @@ class Memtest(unittest.TestCase):
         self.assertIn("build exit 0 after 0s", out)
 
 
+class MediaLog(unittest.TestCase):
+    """The statements of tables.sql that build media_play and add its unscrobbled plays to music_play."""
+
+    def setUp(self) -> None:
+        with open(os.path.join(os.path.dirname(os.path.abspath(build.__file__)), "tables.sql")) as f:
+            statements = build.statements(f.read())
+        self.media_play = next(s for s in statements if "CREATE OR REPLACE TABLE media_play AS" in s)
+        self.name_key = next(s for s in statements if "CREATE OR REPLACE MACRO name_key" in s)
+        self.music_play = [s for s in statements if "CREATE OR REPLACE TABLE music_play AS" in s][-1]
+        self.con = duckdb.connect()
+        self.con.execute("SET TimeZone = 'UTC'")
+        self.con.execute(
+            "CREATE TABLE media_now_playing (device_uuid VARCHAR, device VARCHAR, platform VARCHAR, ts TIMESTAMPTZ, "
+            "state INTEGER, title VARCHAR, artist VARCHAR, album VARCHAR, duration_s DOUBLE, media_type VARCHAR, "
+            "app VARCHAR, output VARCHAR)"
+        )
+        self.con.execute(
+            "CREATE TABLE music_play (ts TIMESTAMPTZ, artist VARCHAR, album VARCHAR, track VARCHAR, source VARCHAR)"
+        )
+
+    def event(self, platform: str, time: str, state: int, title: str, duration: int) -> None:
+        self.con.execute(
+            "INSERT INTO media_now_playing VALUES ($1, $1, $1, $2, $3, $4, 'R.E.M.', NULL, $5, 'Music', "
+            "'com.apple.Music', NULL)",
+            [platform, f"2026-12-16 {time}+00", state, title, duration],
+        )
+
+    def scrobble(self, time: str, title: str) -> None:
+        self.con.execute("INSERT INTO music_play VALUES ($1, 'R.E.M.', NULL, $2, 'lastfm')", [f"2026-{time}+00", title])
+
+    def added(self) -> list[tuple]:
+        for stmt in (self.media_play, self.name_key, self.music_play, self.music_play):  # twice: no row is added again
+            self.con.execute(stmt)
+        return self.con.execute(
+            "SELECT strftime(ts, '%H:%M:%S'), track FROM music_play WHERE source = 'media_log' ORDER BY ts"
+        ).fetchall()
+
+    def test_time_goes_to_the_track_that_played(self) -> None:
+        self.event("macos", "13:52:16", 1, "Nightswimming", 257)
+        self.event("macos", "13:56:35", 1, "Find the River", 232)
+        self.event("macos", "13:56:35", 3, "Nightswimming", 257)
+        self.event("macos", "13:57:43", 2, "Find the River", 232)
+        self.event("macos", "15:00:00", 2, "Drive", 271)  # a pause alone is not a play
+        self.assertEqual(self.added(), [("13:52:16", "Nightswimming"), ("13:56:35", "Find the River")])
+        played = self.con.execute("SELECT title, played_s FROM media_play ORDER BY start_ts").fetchall()
+        self.assertEqual(played, [("Nightswimming", 257), ("Find the River", 68), ("Drive", 0)])
+
+    def test_watch_copy_counts_once_and_scrobbles_match(self) -> None:
+        for platform, start, end in (("ios", "10:00:00", "10:04:00"), ("watchos", "10:01:00", "10:05:00")):
+            self.event(platform, start, 1, "Drive (Remastered)", 240)
+            self.event(platform, end, 3, "Drive (Remastered)", 240)
+        self.event("ios", "11:00:00", 1, "Ignoreland", 240)
+        self.event("ios", "11:04:00", 1, "Try Not To Breathe", 240)
+        self.event("ios", "11:08:00", 1, "Star Me Kitten", 240)
+        self.event("ios", "11:08:20", 3, "Star Me Kitten", 240)  # too short to count
+        self.scrobble("12-16 11:15:00", "Ignoreland (2017 Remaster)")
+        self.scrobble("12-16 20:30:00", "Try Not to Breathe")
+        self.assertEqual(self.added(), [("10:00:00", "Drive (Remastered)")])
+
+    def test_a_scrobble_matches_one_play(self) -> None:
+        for start, end in (("10:00:00", "10:04:00"), ("10:10:00", "10:14:00")):
+            self.event("macos", start, 1, "Drive", 240)
+            self.event("macos", end, 3, "Drive", 240)
+            self.event("macos", end, 1, "Interlude", 20)
+        self.scrobble("12-16 10:10:01", "Drive")
+        self.assertEqual(self.added(), [("10:00:00", "Drive")])
+
+
 if __name__ == "__main__":
     unittest.main()

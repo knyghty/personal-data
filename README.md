@@ -354,7 +354,7 @@ The `listenbrainz` source stores the plays a scrobbler sends to ListenBrainz, wh
 
 The first runs backfill the whole history from `/1/user/<user>/listens` (1000 per page), newest page first, 50 requests per run, into `listens`, each page verbatim and named by its oldest listen; `listenbrainz/cursor` in the state is where the next run continues. Each hourly run then reads again from 14 days before the newest stored listen and commits only listens not stored before into `listen`, a list of the new listens with the request and their count in `request`. Listens are keyed on their time and `recording_msid`. 5xx replies and the API's browser-check page are retried, each retry on a new connection; a 429 ends the run and keeps what it committed.
 
-`music_play` uses ListenBrainz after the last Last.fm scrobble, so a Last.fm history imported into ListenBrainz is not counted twice. A history imported after the backfill finished is older than the lookback and is not read; remove `listenbrainz/last` and `listenbrainz/seen` with `PUT /admin/state` to backfill again.
+`music_play` uses ListenBrainz after the last Last.fm scrobble, so a Last.fm history imported into ListenBrainz is not counted twice. Music app plays that no scrobbler sent are added from `media_play` with source `media_log`; the comment above that statement in `duckdb/tables.sql` has the matching rule. A history imported after the backfill finished is older than the lookback and is not read; remove `listenbrainz/last` and `listenbrainz/seen` with `PUT /admin/state` to backfill again.
 
 Expected volume: about 1 KB per scrobble, so roughly 10 to 20 MB per year, plus the backfill once.
 
