@@ -1171,8 +1171,10 @@ WHERE duration_s > 30 AND played_s >= least(duration_s / 2, 240)
 
 -- ListenBrainz after the last Last.fm scrobble, since Last.fm stopped serving reads without Pro in December 2026. A
 -- second statement, so that music_play keeps the rows above while ListenBrainz has no files yet.
+-- It can run again on its own, over a table that already holds its rows, so it takes only the first statement's. The
+-- plays no scrobbler sent are added below, after media_play.
 CREATE OR REPLACE TABLE music_play AS
-SELECT * FROM music_play
+SELECT * FROM music_play WHERE source IN ('lastfm', 'apple_music')
 UNION ALL
 SELECT ts, artist, album, track, 'listenbrainz'
 FROM listenbrainz_listen
@@ -1607,25 +1609,77 @@ FROM staging.screen_time_push,
 LEFT JOIN screen_time_device AS d ON d.device_uuid = (m->>'device_uuid')
 WHERE (m->>'stream') = 'restricted/Media.NowPlaying';
 
--- A play is a run of events with the same title on one device; it lasts until the next event there that isn't the
--- same title, capped at the track's duration.
+-- A play is a run of events with the same title and app on one device; it lasts until the next event there that isn't
+-- the same title, capped at the track's duration. At a track change the old track's stop and the new one's start carry
+-- the same time, so the start sorts last: otherwise the time played goes to the wrong track. A run that never plays
+-- (a pause seen again) has played 0 s; least() alone would skip its NULL and give the whole duration.
 CREATE OR REPLACE TABLE media_play AS
 WITH e AS (
-  SELECT *, lead(ts) OVER (PARTITION BY device_uuid ORDER BY ts) AS next_ts,
-         title IS DISTINCT FROM lag(title) OVER (PARTITION BY device_uuid ORDER BY ts) AS starts
+  SELECT *, lead(ts) OVER w AS next_ts,
+         title IS DISTINCT FROM lag(title) OVER w OR app IS DISTINCT FROM lag(app) OVER w AS starts
   FROM media_now_playing
   WHERE title IS NOT NULL OR state <> 1
+  WINDOW w AS (PARTITION BY device_uuid ORDER BY ts, state = 1, state, title)
 ), g AS (
-  SELECT *, sum(starts::INT) OVER (PARTITION BY device_uuid ORDER BY ts) AS play
+  SELECT *, sum(starts::INT) OVER (PARTITION BY device_uuid ORDER BY ts, state = 1, state, title
+                                   ROWS UNBOUNDED PRECEDING) AS play
   FROM e
 )
 SELECT device_uuid, any_value(device) AS device, any_value(platform) AS platform, min(ts) AS start_ts,
        any_value(title) AS title, any_value(artist) AS artist, any_value(album) AS album, any_value(media_type) AS media_type,
        any_value(app) AS app, any_value(output) AS output, max(duration_s) AS duration_s,
-       least(sum(date_diff('millisecond', ts, coalesce(next_ts, ts)) / 1000) FILTER (WHERE state = 1), max(duration_s)) AS played_s
+       least(coalesce(sum(date_diff('millisecond', ts, coalesce(next_ts, ts)) / 1000) FILTER (WHERE state = 1), 0),
+             max(duration_s)) AS played_s
 FROM g
 WHERE title IS NOT NULL
 GROUP BY device_uuid, play;
+
+-- A title or artist reduced to its letters and digits, to compare across sources: no case, accents, punctuation or
+-- bracketed parts such as "(2017 Remaster)", unless nothing else is left.
+CREATE OR REPLACE MACRO name_key(s) AS coalesce(
+  nullif(regexp_replace(lower(strip_accents(regexp_replace(s, '[(\[][^)\]]*[)\]]', '', 'g'))), '[^\p{L}\p{N}]', '', 'g'), ''),
+  lower(s));
+
+-- Music app plays from 16 October 2026 that no scrobbler sent: tracks over 30 s, played for a quarter of the track (at
+-- least 30 s) or 4 minutes, less than Last.fm asks for. The Watch logs what the iPhone plays, up to a few minutes
+-- late, so its play counts only if the iPhone logged none of that song at an overlapping time. A scrobble's time is
+-- not always the start, and iPhone scrobbles can arrive hours late: each play is paired with the nearest scrobble of
+-- the song within 30 minutes, each scrobble used once, then what is left with an unused scrobble up to a day later.
+-- Plays without a scrobble are added. Like the ListenBrainz statement, it drops its own earlier rows first.
+CREATE OR REPLACE TABLE music_play AS
+WITH p AS (
+  SELECT *, name_key(title) AS track_key, name_key(artist) AS artist_key, start_ts + to_milliseconds((played_s * 1000)::BIGINT) AS end_ts
+  FROM media_play
+  WHERE app = 'com.apple.Music' AND start_ts >= TIMESTAMPTZ '2026-10-16 00:00:00+02' AND played_s > 0
+), play AS MATERIALIZED (
+  SELECT row_number() OVER (ORDER BY start_ts, device_uuid) AS play_id, *
+  FROM p
+  WHERE duration_s > 30 AND played_s >= least(greatest(duration_s / 4, 30), 240)
+    AND (platform <> 'watchos'
+         OR NOT EXISTS (SELECT 1 FROM p AS i WHERE i.platform = 'ios' AND i.track_key = p.track_key
+                                               AND i.start_ts < p.end_ts AND p.start_ts < i.end_ts))
+), pair AS MATERIALIZED (
+  SELECT play_id, scrobble_id, epoch(s.ts - play.start_ts) AS late_s
+  FROM play
+  JOIN (SELECT row_number() OVER (ORDER BY ts, artist, track) AS scrobble_id, ts, name_key(track) AS track_key,
+               name_key(artist) AS artist_key
+        FROM music_play WHERE source <> 'media_log') AS s
+    ON s.track_key = play.track_key AND s.ts BETWEEN play.start_ts - INTERVAL 30 MINUTE AND play.start_ts + INTERVAL 24 HOUR
+   AND coalesce(contains(s.artist_key, play.artist_key) OR contains(play.artist_key, s.artist_key), true)
+), near AS MATERIALIZED (
+  SELECT play_id, scrobble_id FROM pair WHERE abs(late_s) <= 1800
+  QUALIFY row_number() OVER (PARTITION BY play_id ORDER BY abs(late_s), scrobble_id) = 1
+      AND row_number() OVER (PARTITION BY scrobble_id ORDER BY abs(late_s), play_id) = 1
+), late AS (
+  SELECT play_id FROM pair
+  WHERE play_id NOT IN (SELECT play_id FROM near) AND scrobble_id NOT IN (SELECT scrobble_id FROM near)
+  QUALIFY row_number() OVER (PARTITION BY play_id ORDER BY abs(late_s), scrobble_id) = 1
+      AND row_number() OVER (PARTITION BY scrobble_id ORDER BY abs(late_s), play_id) = 1
+)
+SELECT * FROM music_play WHERE source <> 'media_log'
+UNION ALL
+SELECT start_ts, artist, album, title, 'media_log' FROM play
+WHERE play_id NOT IN (SELECT play_id FROM near) AND play_id NOT IN (SELECT play_id FROM late);
 
 -- Biome context streams, sent raw like media. Field meanings are read off the records, not from a published schema.
 CREATE OR REPLACE TABLE biome_event AS
@@ -3147,7 +3201,7 @@ COMMENT ON TABLE lastfm_scrobble IS 'The owner''sLast.fm scrobbles: Apple Music 
 COMMENT ON TABLE listenbrainz_listen IS 'The owner''s ListenBrainz listens, sent by a scrobbler app, from December 2026 when Last.fm stopped serving scrobbles without Pro (older ones only if imported from Last.fm). ts is when the scrobbler counted the play. recording_mbid and release_mbid are ListenBrainz''s MusicBrainz match, null when unmatched. client is the submitting app.';
 COMMENT ON TABLE lastfm_loved IS 'Tracks the owner currently loves on Last.fm, with when he loved them.';
 COMMENT ON TABLE apple_music_play IS 'Every Apple Music play from Apple''s data export, from April 2024 to the export date (17 Oct 2026), including skips: played_s is how long it played, duration_s the track length. started_at is when it started. artist comes from the library or Apple''s play history, as the export has none on plays; null for a few. device is IPHONE, APPLETV, WATCH and so on.';
-COMMENT ON TABLE music_play IS 'All music the owner listened to, one row per counted play: Apple Music plays from the data export until the first Last.fm scrobble (16 Oct 2026), Last.fm scrobbles until Last.fm required Pro to read them (29 Nov 2026), ListenBrainz listens after, so nothing is counted twice. Apple plays count by Last.fm''s rule (over 30 s, played half or 4 minutes). source says which. Use this for listening history; apple_music_play has skips and devices.';
+COMMENT ON TABLE music_play IS 'All music the owner listened to, one row per counted play: Apple Music plays from the data export until the first Last.fm scrobble (16 Oct 2026), Last.fm scrobbles until Last.fm required Pro to read them (29 Nov 2026), ListenBrainz listens after, and from 16 Oct 2026 Music app plays from media_play that no scrobble matches (source media_log), so nothing is counted twice. Apple plays count by Last.fm''s rule (over 30 s, played half or 4 minutes); media_log plays count from a quarter of the track (at least 30 s) or 4 minutes. source says which. Use this for listening history; apple_music_play has skips and devices.';
 COMMENT ON TABLE apple_tv_play IS 'Viewing sessions in the Apple TV app from Apple''s data export: series, season and episode title, played_s watched in the session, length_s the episode length.';
 COMMENT ON TABLE apple_podcast_episode IS 'Podcast episodes in Apple Podcasts from Apple''s data export, as of the export: the feed, podcast title (null for feeds no longer followed), last played and marked-played times, position_s in the episode and play count. Episode titles are not in the export.';
 COMMENT ON TABLE apple_purchase IS 'App Store and other Apple purchases and free downloads from Apple''s data export: item, the app it belongs to for in-app purchases, amount (0 for free) in currency, refunded, payment method.';
