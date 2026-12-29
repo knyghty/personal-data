@@ -17,7 +17,7 @@ log=$(journalctl --unit "$unit" --lines 40 --no-pager --output short-iso 2>&1 | 
 text=$(printf 'Systemd: %s failed on %s (result %s, exit status %s)\nLast lines of its journal:\n%s' \
   "$unit" "$host" "$result" "$status" "$log")
 
-body=$(jq -n --arg key "unit/$unit" --arg text "$text" '{key: $key, text: $text}')
+body=$(jq -nc --arg key "unit/$unit" --arg text "$text" '{key: $key, text: $text}')
 if curl -fsS --max-time 60 -X POST -H "Authorization: Bearer $ADMIN_SECRET" -H "Content-Type: application/json" \
   --data "$body" "http://127.0.0.1:$COLLECTOR_PORT/admin/fixer"; then
   echo
@@ -30,7 +30,7 @@ if [ -n "$(find "$stamp" -mmin -60 2>/dev/null)" ]; then
   echo "started the routine for $unit within the hour"
   exit 0
 fi
-body=$(jq -n --arg text "$text" '{text: ($text + "\n\nCollector state: the collector did not answer /admin/fixer.")}')
+body=$(jq -nc --arg text "$text" '{text: ($text + "\n\nCollector state: the collector did not answer /admin/fixer.")}')
 curl -fsS --retry 3 --retry-all-errors --max-time 60 -X POST -H "Authorization: Bearer $ROUTINE_TOKEN" \
   -H "anthropic-beta: experimental-cc-routine-2026-04-01" -H "anthropic-version: 2023-06-01" \
   -H "Content-Type: application/json" --data "$body" "$ROUTINE_FIRE_URL" >/dev/null
