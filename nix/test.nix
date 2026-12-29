@@ -16,6 +16,20 @@ let
         with open(f"/run/memtest-{name}", "w") as f:
             f.write(jwt.encode(dict(claims, **extra), key, algorithm="RS256", headers={"kid": "test"}))
   '';
+  # Stands in for the fixer routine's fire endpoint: appends each request's body to /run/fired.
+  fire = builtins.toFile "fire.py" ''
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class Fire(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            with open("/run/fired", "ab") as f:
+                f.write(body + b"\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"claude_code_session_url": "test"}')
+    HTTPServer(("127.0.0.1", 8091), Fire).serve_forever()
+  '';
 in
 {
   name = "personal-data";
@@ -70,6 +84,8 @@ in
           environmentFile = "${pkgs.writeText "collector.env" ''
             ADMIN_SECRET=test-admin
             INGEST_URL=http://127.0.0.1:8082/test-token/ingest
+            ROUTINE_FIRE_URL=http://127.0.0.1:8091/fire
+            ROUTINE_TOKEN=test-routine
           ''}";
         };
       };
@@ -92,6 +108,20 @@ in
     # Without its state the collector stays down.
     machine.fail("systemctl is-active personal-data-collector.service")
 
+    # A failed unit starts the fixer routine; with the collector down, directly, at most once an hour per unit.
+    python = "${self.packages.x86_64-linux.query-env}/bin/python"
+    machine.succeed(f"systemd-run --unit fake-routine {python} ${fire}")
+    machine.wait_for_open_port(8091)
+    machine.fail("systemctl start personal-data-hourly.service")
+    machine.wait_until_succeeds("grep -q 'Systemd: personal-data-hourly.service failed' /run/fired")
+    fired = json.loads(machine.succeed("head -n 1 /run/fired"))
+    assert "exit status 7" in fired["text"] and "collector did not answer" in fired["text"], fired
+    notifier = "personal-data-unit-failed@personal-data-hourly.service.service"
+    machine.wait_until_succeeds(f"systemctl show -P ActiveState {notifier} | grep -qx inactive")
+    machine.fail("systemctl start personal-data-hourly.service")
+    machine.wait_until_succeeds(f"journalctl -u {notifier} | grep -q 'within the hour'")
+    assert machine.succeed("wc -l < /run/fired").strip() == "1"
+
     # The query server reads the collector's raw/ through its own query/raw.
     machine.succeed("sudo -u personal-data-query ls /var/lib/personal-data/query/raw/")
     machine.fail("sudo -u personal-data-query ls /var/lib/personal-data/collector/")
@@ -109,7 +139,6 @@ in
 
     # POST /memtest, from the memtest workflow's OIDC token only, has the host rebuild every table into a scratch
     # lake and serves the filtered output.
-    python = "${self.packages.x86_64-linux.query-env}/bin/python"
     machine.succeed(f"mkdir /run/memtest-jwks && {python} ${oidc}")
     machine.succeed(f"systemd-run --unit memtest-jwks {python} -m http.server -b 127.0.0.1 -d /run/memtest-jwks 8090")
     machine.wait_for_open_port(8090)
@@ -190,5 +219,10 @@ in
         machine.fail(f"ss -ltnH 'sport = :{port}' | grep -v 127.0.0.1 | grep -q .")
 
     machine.succeed("systemctl list-timers | grep personal-data-hourly")
+
+    # With the collector up, a failure goes through its /admin/fixer, which adds its own state.
+    machine.succeed("systemctl start personal-data-unit-failed@personal-data-test.service.service")
+    fired = json.loads(machine.succeed("tail -n 1 /run/fired"))
+    assert "Systemd: personal-data-test.service failed" in fired["text"] and "Collector state" in fired["text"], fired
   '';
 }

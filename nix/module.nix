@@ -41,6 +41,21 @@ let
     text = builtins.readFile ./restore-drill.sh;
   };
 
+  unitFailedScript = pkgs.writeShellApplication {
+    name = "personal-data-unit-failed";
+    runtimeInputs = with pkgs; [
+      coreutils
+      curl
+      findutils
+      jq
+      systemd
+    ];
+    text = builtins.readFile ./unit-failed.sh;
+  };
+  # Every unit of the pipeline hands its failure to the fixer routine (unit-failed.sh). It needs the collector's
+  # secrets, so only where the collector runs.
+  onFailure = lib.optional cfg.collector.enable "personal-data-unit-failed@%n.service";
+
   hardening = {
     NoNewPrivileges = true;
     ProtectSystem = "strict";
@@ -197,6 +212,7 @@ in
 
     systemd.services.personal-data-query = {
       description = "personal-data query server";
+      inherit onFailure;
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
@@ -252,6 +268,7 @@ in
 
     systemd.services.personal-data-collector = lib.mkIf cfg.collector.enable {
       description = "personal-data collector";
+      inherit onFailure;
       wantedBy = [ "multi-user.target" ];
       after = [
         "network-online.target"
@@ -297,6 +314,7 @@ in
     # Until the cutover the bucket is the source of truth: copy what is new, as the collector would write it here.
     systemd.services.personal-data-import = lib.mkIf cfg.import.enable {
       description = "Copy personal-data's raw files from the Tigris bucket";
+      inherit onFailure;
       # A run takes minutes; started by a deploy it held the activation past deploy-rs's confirmation timeout. The
       # timer starts the new script within 15 minutes.
       restartIfChanged = false;
@@ -359,6 +377,7 @@ in
       };
     };
     systemd.services.restic-backups-personal-data = lib.mkIf cfg.backup.enable {
+      inherit onFailure;
       restartIfChanged = false;
       serviceConfig = {
         Nice = 10;
@@ -374,6 +393,7 @@ in
     # The result lands in raw/backup/drill/ for the query server.
     systemd.services.personal-data-restore-drill = lib.mkIf cfg.backup.enable {
       description = "personal-data restore drill";
+      inherit onFailure;
       # A backup first, so the drill always has a fresh snapshot to restore, even right after a deploy.
       wants = [ "restic-backups-personal-data.service" ];
       after = [ "restic-backups-personal-data.service" ];
@@ -406,6 +426,7 @@ in
     # Start the hourly run at :23.
     systemd.services.personal-data-hourly = lib.mkIf cfg.collector.enable {
       description = "personal-data hourly run";
+      inherit onFailure;
       after = [ "personal-data-collector.service" ];
       requires = [ "personal-data-collector.service" ];
       path = [ pkgs.curl ];
@@ -420,6 +441,26 @@ in
           cfg.collector.environmentFile != null
         ) cfg.collector.environmentFile;
         Restart = "no";
+      };
+    };
+    # OnFailure= of the units above: personal-data-unit-failed@<unit>.service.
+    systemd.services."personal-data-unit-failed@" = lib.mkIf cfg.collector.enable {
+      description = "Hand the failure of %i to the fixer routine";
+      environment = {
+        UNIT = "%i";
+        COLLECTOR_PORT = toString cfg.collector.port;
+      };
+      serviceConfig = hardening // {
+        Type = "oneshot";
+        Restart = "no";
+        ExecStart = lib.getExe unitFailedScript;
+        # ADMIN_SECRET, ROUTINE_FIRE_URL and ROUTINE_TOKEN.
+        EnvironmentFile =
+          lib.optional (cfg.collector.environmentFile != null) cfg.collector.environmentFile
+          ++ cfg.collector.extraEnvironmentFiles;
+        DynamicUser = true;
+        SupplementaryGroups = [ "systemd-journal" ];
+        StateDirectory = "personal-data-unit-failed";
       };
     };
     systemd.timers.personal-data-hourly = lib.mkIf cfg.collector.enable {
