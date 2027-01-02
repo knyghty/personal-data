@@ -3,7 +3,6 @@
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::str::FromStr;
-use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::env::Vars;
@@ -643,19 +642,7 @@ impl App {
     /// The run itself, inside the run's span.
     async fn run_steps(&self, force_daily: bool) -> Report {
         let check_in = self.cron.start(&self.http).await;
-        let report = {
-            let _running = self.raw.start_run();
-            let report = self.run_jobs(force_daily).await;
-            self.raw
-                .flush()
-                .instrument(info_span!(
-                    "flush",
-                    "sentry.op" = "collector.ingest",
-                    "sentry.name" = "ingest call"
-                ))
-                .await;
-            report
-        };
+        let report = self.run_jobs(force_daily).await;
         let persistent = self.persistent(&report);
         self.remember_run(&report);
         // The check-in fails only for what a deploy or a code change can fix: a phone that stopped pushing or stale
@@ -1013,11 +1000,7 @@ impl Env {
             compressing: Semaphore::new(2),
             http,
             ingest_url: self.get("INGEST_URL"),
-            // INGEST_EVERY_SAVE calls ingest for every file again, waking the query server each time.
-            defer_ingest: AtomicBool::new(self.get("INGEST_EVERY_SAVE").is_none()),
-            pending: Mutex::default(),
             root,
-            runs: AtomicUsize::new(0),
         })
     }
 
