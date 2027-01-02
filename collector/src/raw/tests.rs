@@ -1,11 +1,10 @@
 //! Tests against the fake bucket and ingest route.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::env::temp_dir;
 use std::fs::{read, read_dir, remove_dir_all};
 
 use anyhow::{Result, ensure};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use zstd::bulk::decompress;
 
@@ -127,30 +126,16 @@ async fn uploads_a_file_added_by_hand() -> Result<()> {
     Ok(())
 }
 
-/// With `defer_ingest`, a file stored outside a run is only queued; the next run's call names it.
+/// Every save outside a run calls ingest at once, so a push is in the tables after one build.
 #[tokio::test]
-async fn defers_ingest_outside_a_run() -> Result<()> {
+async fn calls_ingest_for_every_save() -> Result<()> {
     let (api, recorded) = testing::fake_github().await;
     let app = testing::app(&api);
-    app.raw.defer_ingest.store(true, Ordering::SeqCst);
-    let _queued = tri!(app.save(&[file("raw/push/1.json", "{}")], "push").await);
+    let _first = tri!(app.save(&[file("raw/push/1.json", "{}")], "push").await);
+    let _second = tri!(app.save(&[file("raw/push/2.json", "{}")], "push").await);
     ensure!(
-        testing::lock(&recorded).trees.is_empty(),
-        "no ingest call outside a run"
-    );
-    {
-        let _running = app.raw.start_run();
-        let _sent = tri!(app.save(&[file("raw/poll/2.json", "{}")], "poll").await);
-    };
-    ensure!(
-        testing::lock(&recorded).trees == vec![vec!["raw/push/1.json", "raw/poll/2.json"]],
-        "the run's call names the queued file too"
-    );
-    let _flushed = tri!(app.save(&[file("raw/push/3.json", "{}")], "push").await);
-    app.raw.flush().await;
-    ensure!(
-        testing::lock(&recorded).trees.last() == Some(&vec!["raw/push/3.json".to_owned()]),
-        "flush names what is queued"
+        testing::lock(&recorded).trees == vec![vec!["raw/push/1.json"], vec!["raw/push/2.json"]],
+        "one ingest call per save"
     );
     Ok(())
 }
@@ -164,12 +149,9 @@ async fn writes_to_a_local_directory() -> Result<()> {
     let raw = Raw {
         bucket: None,
         compressing: Semaphore::new(2),
-        defer_ingest: AtomicBool::new(false),
         http: reqwest::Client::new(),
         ingest_url: Some(format!("{api}/ingest")),
-        pending: Mutex::default(),
         root: Some(root.clone()),
-        runs: AtomicUsize::new(0),
     };
     let files = [
         file("raw/a/1.json", "{\"a\":1}"),

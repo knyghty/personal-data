@@ -265,6 +265,12 @@ def fetch_sql() -> None:
                 timeout=30,
             )
             r.raise_for_status()
+            # An unchanged file keeps its time: build.py rebuilds the tables that read a file with a new one, and
+            # watched_offer alone took 18 of a build's 45 seconds.
+            if os.path.exists(path):
+                with open(path) as f:
+                    if f.read() == r.text:
+                        continue
             with open(path + ".tmp", "w") as f:
                 f.write(r.text)
             os.replace(path + ".tmp", path)
@@ -311,8 +317,9 @@ def build_sync(paths: list[str], reconcile: bool = False, force: bool = False) -
     with build_lock, sentry_sdk.start_transaction(op="build", name="ingest and build") as txn:
         txn.set_data("paths", len(paths))
         if sync.LOCAL:
-            # The collector wrote the files here already: they count as arrived.
-            got = len(paths)
+            # The collector wrote the files here already: they count as arrived. The first build after a start always
+            # runs, for files whose ingest call came while the server was down.
+            got = len(paths) + reconcile
         else:
             with sentry_sdk.start_span(op="sync.download", name="download ingested files"):
                 con = sync.connect()
@@ -376,7 +383,7 @@ def build_sync(paths: list[str], reconcile: bool = False, force: bool = False) -
 def worker() -> None:
     """Build whenever ingest calls queued files; calls that arrive during a build share the next one.
 
-    The first build after a start lists the bucket, for files whose ingest call came while the server was down.
+    The first build after a start looks for files whose ingest call came while the server was down.
     """
     first = True
     while True:
